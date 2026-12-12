@@ -468,6 +468,22 @@ struct World {
     vector<RouteArc> rsa_arcs;                       // flat adjacency, ascending target per node (rebuilt each call)
     vector<vector<double>> rsa_dist;                 // all-pairs distances
     vector<vector<int>> rsa_next;                    // all-pairs next-hop
+    // Cached unique sorted out-neighbors per node for O(E) adjacency extraction when adj only has link entries.
+    vector<size_t> rsa_target_start;
+    vector<int> rsa_targets;
+    int rsa_cached_nnodes = -1;
+    int rsa_cached_nlinks = -1;
+
+    // Transposed route_next cache and per-destination on-path link lists for duo_update_preference:
+    // duo_route_next_T[dest * nnodes + start] = route_next[start][dest].
+    // duo_on_path_links[dest] holds ascending link IDs on the shortest-path tree toward dest.
+    vector<int> duo_route_next_T;
+    vector<vector<int>> duo_on_path_links;
+    vector<int> duo_link_start_ids;
+    vector<int> duo_link_end_ids;
+    bool duo_route_next_T_valid = false;
+    int duo_cached_nnodes = -1;
+    int duo_cached_nlinks = -1;
 
     bool flag_initialized;
 
@@ -534,14 +550,16 @@ struct World {
     int resolve_num_threads() const;
 
     void duo_update_preference(double weight);
-    void duo_update_preference_parallel_work(double weight, const vector<const int *> &start_rows, const vector<int> &end_ids);
+    void duo_prepare_cache();
+    void duo_build_transpose_parallel_work();
+    void duo_update_preference_parallel_work(double weight);
     void route_choice_duo();
     void route_choice_duo_gradual();
 
     // All-pairs shortest path (Dijkstra from each source).
     // Results are written into rsa_dist / rsa_next.
     void route_search_all(const vector<vector<double>> &adj, double infty);
-    void route_search_all_prepare(const vector<vector<double>> &adj, double &infty);
+    void route_search_all_prepare(const vector<vector<double>> &adj, double &infty, bool link_only = false);
     void route_search_all_parallel_work(int nsize, double infty);
 
     // Enumerate k random routes between all reachable node pairs

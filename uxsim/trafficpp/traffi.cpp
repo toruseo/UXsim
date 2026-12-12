@@ -1338,104 +1338,176 @@ struct RouteQueueLater {
     }
 };
 
-void World::route_search_all_prepare(const vector<vector<double>> &adj, double &infty) {
+void World::route_search_all_prepare(const vector<vector<double>> &adj, double &infty, bool link_only) {
     int nsize = (int)adj.size();
     if (std::fabs(infty) < 1e-9) {
         infty = std::numeric_limits<double>::infinity();
     }
 
     // Build the flat adjacency into reused scratch buffers.
-    // The `adj[i][j] > 0.0` edge filter runs on every call, so positive cells that are not links act as edges.
     rsa_arc_start.resize(nsize + 1);
     rsa_arcs.clear();
-    for (int i = 0; i < nsize; i++) {
-        rsa_arc_start[i] = rsa_arcs.size();
-        const auto &adji = adj[i];
-        for (int j = 0; j < nsize; j++) {
-            if (adji[j] > 0.0) {
-                rsa_arcs.push_back({adji[j], j});
+    if (link_only && nsize == (int)nodes.size()) {
+        int nlinks = (int)links.size();
+        if (rsa_cached_nnodes != nsize || rsa_cached_nlinks != nlinks) {
+            rsa_target_start.resize(nsize + 1);
+            rsa_targets.clear();
+            rsa_targets.reserve(nlinks);
+            vector<int> tmp;
+            for (int i = 0; i < nsize; i++) {
+                rsa_target_start[i] = rsa_targets.size();
+                tmp.clear();
+                for (Link *ln : nodes[i]->out_links) {
+                    tmp.push_back(ln->end_node->id);
+                }
+                if (tmp.size() > 1) {
+                    std::sort(tmp.begin(), tmp.end());
+                    tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
+                }
+                for (int j : tmp) rsa_targets.push_back(j);
+            }
+            rsa_target_start[nsize] = rsa_targets.size();
+            rsa_cached_nnodes = nsize;
+            rsa_cached_nlinks = nlinks;
+        }
+        const size_t *tstart = rsa_target_start.data();
+        const int *targets = rsa_targets.data();
+        for (int i = 0; i < nsize; i++) {
+            rsa_arc_start[i] = rsa_arcs.size();
+            const double *adji = adj[i].data();
+            for (size_t k = tstart[i]; k < tstart[i + 1]; k++) {
+                int j = targets[k];
+                double w = adji[j];
+                if (w > 0.0) {
+                    rsa_arcs.push_back({w, j});
+                }
+            }
+        }
+    } else {
+        // General path: the `adj[i][j] > 0.0` edge filter runs on every cell, so positive cells that are not links act as edges.
+        for (int i = 0; i < nsize; i++) {
+            rsa_arc_start[i] = rsa_arcs.size();
+            const auto &adji = adj[i];
+            for (int j = 0; j < nsize; j++) {
+                if (adji[j] > 0.0) {
+                    rsa_arcs.push_back({adji[j], j});
+                }
             }
         }
     }
     rsa_arc_start[nsize] = rsa_arcs.size();
 
-    // Reset dist / next-hop buffers to infty / -1.
+    // Only size the outer vectors here; each row is allocated/initialized in parallel inside route_search_all_parallel_work.
     rsa_dist.resize(nsize);
     rsa_next.resize(nsize);
-    for (int i = 0; i < nsize; i++) {
-        rsa_dist[i].assign(nsize, infty);
-        rsa_next[i].assign(nsize, -1);
-    }
 }
 
 void World::route_search_all_parallel_work(int nsize, double infty) {
     const size_t *arc_start = rsa_arc_start.data();
     const RouteArc *arcs = rsa_arcs.data();
-    // Every arc pushes at most once and the source adds one entry, so the buffer cannot overflow.
-    vector<RouteQueueEntry> queue(rsa_arcs.size() + 1);
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    // Every arc pushes at most once plus one sentinel slot at index 0.
+    vector<RouteQueueEntry> queue(rsa_arcs.size() + 2);
     RouteQueueEntry *q = queue.data();
     #pragma omp for schedule(static)
     for (int start = 0; start < nsize; start++) {
+        rsa_dist[start].assign(nsize, infty);
+        rsa_next[start].assign(nsize, -1);
         double *dstart = rsa_dist[start].data();
         int *nhstart = rsa_next[start].data();
         dstart[start] = 0.0;
         nhstart[start] = start;
 
         // q[head..tail) holds the live entries in ascending (distance, node id) order, which is also a valid binary min-heap.
-        // Road networks push in nearly ascending order, so inserting from the tail moves few entries.
-        // When the entries searched and moved exceed their budget of 1024 plus 32 per insertion, the same array continues as a heap for the rest of this source.
-        size_t head = 0;
+        // q[head - 1] always holds the sentinel {-inf, -1} during the sorted phase, removing the `i > head` check from insertion.
+        size_t head = 1;
         size_t tail = 1;
-        q[0] = {0.0, start};
-        bool sorted = true;
+        q[0] = {neg_inf, -1};
         long long shift_credit = 1024;
 
-        while (head < tail) {
-            RouteQueueEntry top;
-            if (sorted) {
-                top = q[head++];
-            } else {
-                std::pop_heap(q + head, q + tail, RouteQueueLater());
-                top = q[--tail];
-                // A push needs a strict improvement, so only the newest entry of a node matches dstart.
-                if (top.d > dstart[top.node]) continue;
+        // Pre-expand the source node so the main loops never branch on (current == start).
+        for (size_t e = arc_start[start]; e < arc_start[start + 1]; e++) {
+            int next = arcs[e].to;
+            double new_dist = arcs[e].weight;
+            if (new_dist < dstart[next]) {
+                dstart[next] = new_dist;
+                nhstart[next] = next;
+                RouteQueueEntry entry{new_dist, next};
+                size_t i = tail++;
+                while (route_queue_less(entry, q[i - 1])) {
+                    q[i] = q[i - 1];
+                    i--;
+                }
+                q[i] = entry;
+                shift_credit += 32 - (long long)(tail - 1 - i);
             }
+        }
+
+        // Phase 1: sorted array queue (optimal for road networks where pushes arrive nearly sorted).
+        while (head < tail && shift_credit >= 0) {
+            RouteQueueEntry top = q[head];
+            q[head] = {neg_inf, -1};
+            head++;
             int current = top.node;
             double dcur = top.d;
             int hop = nhstart[current];
 
-            // Explore neighbors via the flat adjacency
             for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
                 int next = arcs[e].to;
                 double new_dist = dcur + arcs[e].weight;
                 double old_dist = dstart[next];
                 if (new_dist < old_dist) {
                     dstart[next] = new_dist;
-                    // Update next hop
-                    nhstart[next] = (current == start) ? next : hop;
+                    nhstart[next] = hop;
                     RouteQueueEntry entry{new_dist, next};
-                    if (sorted) {
-                        // Distances pop in ascending order, so a settled node cannot improve and a node reached earlier is still in the array.
-                        // Its entry is replaced, which keeps one entry per node in the array.
-                        size_t i;
-                        if (old_dist == infty) {
-                            i = tail++;
-                        } else {
-                            i = tail - 1;
-                            while (q[i].node != next) i--;
-                        }
-                        while (i > head && route_queue_less(entry, q[i - 1])) {
-                            q[i] = q[i - 1];
-                            i--;
-                        }
-                        q[i] = entry;
-                        // tail - 1 - i counts the entries searched and the entries moved.
-                        shift_credit += 32 - (long long)(tail - 1 - i);
-                        if (shift_credit < 0) sorted = false;
+                    size_t i;
+                    if (old_dist == infty) {
+                        i = tail++;
                     } else {
-                        q[tail++] = entry;
-                        std::push_heap(q + head, q + tail, RouteQueueLater());
+                        i = tail - 1;
+                        while (q[i].node != next) i--;
                     }
+                    while (route_queue_less(entry, q[i - 1])) {
+                        q[i] = q[i - 1];
+                        i--;
+                    }
+                    q[i] = entry;
+                    shift_credit += 32 - (long long)(tail - 1 - i);
+                    if (shift_credit < 0) {
+                        // q[head..tail) is sorted ascending, hence already a valid min-heap; finish remaining arcs of `current` in heap mode.
+                        for (e++; e < arc_start[current + 1]; e++) {
+                            int next2 = arcs[e].to;
+                            double new_dist2 = dcur + arcs[e].weight;
+                            if (new_dist2 < dstart[next2]) {
+                                dstart[next2] = new_dist2;
+                                nhstart[next2] = hop;
+                                q[tail++] = {new_dist2, next2};
+                                std::push_heap(q + head, q + tail, RouteQueueLater());
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: binary min-heap fallback when shift budget is exhausted.
+        while (head < tail) {
+            std::pop_heap(q + head, q + tail, RouteQueueLater());
+            RouteQueueEntry top = q[--tail];
+            int current = top.node;
+            double dcur = top.d;
+            if (dcur > dstart[current]) continue;
+            int hop = nhstart[current];
+
+            for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
+                int next = arcs[e].to;
+                double new_dist = dcur + arcs[e].weight;
+                if (new_dist < dstart[next]) {
+                    dstart[next] = new_dist;
+                    nhstart[next] = hop;
+                    q[tail++] = {new_dist, next};
+                    std::push_heap(q + head, q + tail, RouteQueueLater());
                 }
             }
         }
@@ -1444,7 +1516,7 @@ void World::route_search_all_parallel_work(int nsize, double infty) {
 
 void World::route_search_all(const vector<vector<double>> &adj, double infty) {
     int nsize = (int)adj.size();
-    route_search_all_prepare(adj, infty);
+    route_search_all_prepare(adj, infty, false);
     int nth = resolve_num_threads();
     #pragma omp parallel if(nth > 1) num_threads(nth)
     {
@@ -1548,48 +1620,100 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
     return dict_routes;
 }
 
-void World::duo_update_preference_parallel_work(double weight, const vector<const int *> &start_rows, const vector<int> &end_ids){
+void World::duo_prepare_cache(){
+    int nnodes = (int)nodes.size();
+    int nlinks = (int)links.size();
+    if (duo_cached_nlinks != nlinks){
+        duo_link_start_ids.resize(nlinks);
+        duo_link_end_ids.resize(nlinks);
+        for (int l = 0; l < nlinks; l++){
+            duo_link_start_ids[l] = links[l]->start_node->id;
+            duo_link_end_ids[l] = links[l]->end_node->id;
+        }
+        duo_cached_nlinks = nlinks;
+        duo_route_next_T_valid = false;
+    }
+    if (duo_cached_nnodes != nnodes){
+        duo_route_next_T.resize((size_t)nnodes * (size_t)nnodes);
+        duo_on_path_links.resize(nnodes);
+        duo_cached_nnodes = nnodes;
+        duo_route_next_T_valid = false;
+    }
+}
+
+void World::duo_build_transpose_parallel_work(){
+    int nnodes = (int)nodes.size();
+    int nlinks = (int)links.size();
+    constexpr int TILE = 32;
+    int nblocks = (nnodes + TILE - 1) / TILE;
+    int *rn_T = duo_route_next_T.data();
+    const int *l_start = duo_link_start_ids.data();
+    const int *l_end = duo_link_end_ids.data();
+    #pragma omp for schedule(static)
+    for (int bk = 0; bk < nblocks; bk++){
+        int k0 = bk * TILE;
+        int k1 = std::min(k0 + TILE, nnodes);
+        for (int s0 = 0; s0 < nnodes; s0 += TILE){
+            int s1 = std::min(s0 + TILE, nnodes);
+            for (int s = s0; s < s1; s++){
+                const int *rn_s = route_next[s].data();
+                for (int k = k0; k < k1; k++){
+                    rn_T[(size_t)k * (size_t)nnodes + (size_t)s] = rn_s[k];
+                }
+            }
+        }
+        for (int k = k0; k < k1; k++){
+            const int *rn_col = rn_T + (size_t)k * (size_t)nnodes;
+            auto &opl = duo_on_path_links[k];
+            opl.clear();
+            for (int lid = 0; lid < nlinks; lid++){
+                if (rn_col[l_start[lid]] == l_end[lid]){
+                    opl.push_back(lid);
+                }
+            }
+        }
+    }
+}
+
+void World::duo_update_preference_parallel_work(double weight){
     int nnodes = (int)nodes.size();
     int nlinks = (int)links.size();
     #pragma omp for schedule(static)
     for (int k = 0; k < nnodes; k++){
-        auto &pref = route_preference[k];
+        double *pref = route_preference[k].data();
+        const auto &opl = duo_on_path_links[k];
 
         // psum==0.0 iff route_preference[k] has never been reinforced.
         // Tracked incrementally via route_pref_active[k] to avoid an O(links) sum here.
-        double w_tmp = weight;
         if (!route_pref_active[k]){
-            w_tmp = 1; //initialize with deterministic shortest path
-        }
-
-        // For each link in the world, update preference
-        bool reinforced = false;
-        for (int lid = 0; lid < nlinks; lid++){
-            if (start_rows[lid][k] == end_ids[lid]){
-                pref[lid] = (1.0 - w_tmp) * pref[lid] + w_tmp;
-                reinforced = true;
-            }else{
-                pref[lid] = (1.0 - w_tmp) * pref[lid];
+            std::fill_n(pref, nlinks, 0.0);
+            for (int lid : opl){
+                pref[lid] = 1.0;
             }
+            if (!opl.empty()) route_pref_active[k] = 1;
+        } else {
+            const double keep = 1.0 - weight;
+            for (int lid = 0; lid < nlinks; lid++){
+                pref[lid] = keep * pref[lid];
+            }
+            for (int lid : opl){
+                pref[lid] += weight;
+            }
+            if (!opl.empty()) route_pref_active[k] = 1;
         }
-        // A reinforced on-path link makes route_preference[k] strictly positive.
-        if (reinforced) route_pref_active[k] = 1;
     }
 }
 
 void World::duo_update_preference(double weight){
-    int nlinks = (int)links.size();
-    vector<const int *> start_rows(nlinks);
-    vector<int> end_ids(nlinks);
-    for (int l = 0; l < nlinks; l++){
-        start_rows[l] = route_next[links[l]->start_node->id].data();
-        end_ids[l] = links[l]->end_node->id;
-    }
+    duo_prepare_cache();
+    bool need_T = !duo_route_next_T_valid;
     int nth = resolve_num_threads();
     #pragma omp parallel if(nth > 1) num_threads(nth)
     {
-        duo_update_preference_parallel_work(weight, start_rows, end_ids);
+        if (need_T) duo_build_transpose_parallel_work();
+        duo_update_preference_parallel_work(weight);
     }
+    duo_route_next_T_valid = true;
 }
 
 /**
@@ -1747,8 +1871,7 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
 
     // Shared scratch for route_search_all / duo_update_preference across timesteps inside the single parallel region.
     double rsa_infty = 0.0;
-    vector<const int *> duo_start_rows;
-    vector<int> duo_end_ids;
+    bool duo_need_transpose = false;
 
     // Single parallel region spanning the entire timestep loop eliminates per-step fork/join overhead.
     // When nthreads <= 1, if(nthreads > 1) bypasses OpenMP runtime overhead completely.
@@ -1903,8 +2026,11 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
                 if (do_route_search){
                     update_adj_time_matrix();
                     rsa_infty = 0.0;
-                    route_search_all_prepare(adj_mat_time, rsa_infty);
-                } else if (!do_duo){
+                    route_search_all_prepare(adj_mat_time, rsa_infty, true);
+                } else if (do_duo){
+                    duo_prepare_cache();
+                    duo_need_transpose = !duo_route_next_T_valid;
+                } else {
                     if (do_progress) print_progress_line(time);
                     if (ts + 1 < end_ts){
                         timestep = (size_t)(ts + 1);
@@ -1919,23 +2045,21 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
                 {
                     route_dist_record[ts] = std::move(rsa_dist);
                     route_next.swap(rsa_next);
+                    duo_route_next_T_valid = false;
+                    duo_prepare_cache();
+                    duo_need_transpose = true;
                 }
             }
 
             if (do_duo){
-                #pragma omp single
-                {
-                    duo_start_rows.resize(nlinks);
-                    duo_end_ids.resize(nlinks);
-                    for (int l = 0; l < nlinks; l++){
-                        duo_start_rows[l] = route_next[links[l]->start_node->id].data();
-                        duo_end_ids[l] = links[l]->end_node->id;
-                    }
+                if (duo_need_transpose){
+                    duo_build_transpose_parallel_work();
                 }
                 double w_duo = route_choice_update_gradual ? (duo_update_weight * (dt / duo_update_time)) : duo_update_weight;
-                duo_update_preference_parallel_work(w_duo, duo_start_rows, duo_end_ids);
+                duo_update_preference_parallel_work(w_duo);
                 #pragma omp single
                 {
+                    duo_route_next_T_valid = true;
                     if (do_progress) print_progress_line(time);
                     if (ts + 1 < end_ts){
                         timestep = (size_t)(ts + 1);
