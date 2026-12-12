@@ -2253,7 +2253,7 @@ class World:
         if flow >= 0 and volume == -1:
             volume = flow*(t_end-t_start)
 
-        W.demand_total_given += (t_end-t_start)*flow
+        W.demand_total_given += volume
 
         size = int(volume/W.DELTAN)
 
@@ -2312,7 +2312,7 @@ class World:
         if flow >= 0 and volume == -1:
             volume = flow*(t_end-t_start)
             
-        W.demand_total_given += (t_end-t_start)*flow
+        W.demand_total_given += volume
         
         size = int(volume/W.DELTAN)
 
