@@ -924,6 +924,7 @@ class CppWorld:
         self.meta_data = meta_data if meta_data is not None else {}
         self.network_info = ddict(list)
         self.demand_info = ddict(list)
+        self.demand_total_given = 0 #demand specified by parameters of `adddemand` etc. This will be decimated by large deltan.
         self.finalized = 0
         self.world_start_time = time.time()
         self.print_mode = print_mode
@@ -1072,6 +1073,7 @@ class CppWorld:
         self._ensure_cpp_world()
         if volume > 0:
             flow = volume / (t_end - t_start)
+        self.demand_total_given += (t_end - t_start) * flow
         n_before = self._cpp_world.vehicle_count
         # C++ creates the whole demand at once with automatic names.
         # If a custom name can equal one of these names, add vehicles one by one as Python does, so that ValueError comes at that vehicle.
@@ -1129,6 +1131,7 @@ class CppWorld:
         dests = [d for d in dests if d.inlinks] or [self.get_nearest_node(x_dest, y_dest)]
         if flow >= 0 and volume == -1:
             volume = flow * (t_end - t_start)
+        self.demand_total_given += volume
         size = int(volume / self.DELTAN)
         ts = np.linspace(t_start, t_end, size)
         os = self.rng.choice(origs, size=size)
@@ -1142,6 +1145,7 @@ class CppWorld:
         dests = [self.get_node(d) for d in dests if self.get_node(d).inlinks]
         if flow >= 0 and volume == -1:
             volume = flow * (t_end - t_start)
+        self.demand_total_given += volume
         size = int(volume / self.DELTAN)
         ts = np.linspace(t_start, t_end, size)
         os = self.rng.choice(origs, size=size)
@@ -1181,6 +1185,11 @@ class CppWorld:
         if self.adjust_node_capacity:
             for node in self.NODES:
                 node.adjust_node_capacity()
+
+        #demand check
+        demand_actual = len(self.VEHICLES)*self.DELTAN
+        if demand_actual < self.demand_total_given*0.8:
+            warnings.warn(f"The actual demand generated for the simulation is {demand_actual:.0f} veh, although the intended demand specified by the scenario parameters is {self.demand_total_given:.0f} veh. This difference is likely due to a large `deltan` value, as demand smaller than `deltan` is ignored in this simulation. If this is critical, please consider changing the demand settings (e.g., aggregating generation/attraction nodes or changing the `deltan` value).")
 
         self._setup_analyzer()
 

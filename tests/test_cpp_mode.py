@@ -6437,6 +6437,43 @@ def test_adddemand_area2area2_nodes2nodes2():
     assert equal_tolerance(10000, len(W.VEHICLES)*W.DELTAT)
 
 
+def test_demand_decimation_warning():
+    import warnings
+    # Many small OD demands: each OD pair has 20 veh, so deltan=30 rounds all of them to zero.
+    for deltan, decimated in [(1, False), (30, True)]:
+        W = World(cpp=True, name="", deltan=deltan, tmax=2000, print_mode=0, random_seed=0)
+        W.addNode("m", 1, 0)
+        for i in range(10):
+            W.addNode(f"o{i}", 0, i)
+            W.addNode(f"d{i}", 2, i)
+            W.addLink(f"lo{i}", f"o{i}", "m", length=1000)
+            W.addLink(f"ld{i}", "m", f"d{i}", length=1000)
+        for i in range(10):
+            for j in range(10):
+                W.adddemand(f"o{i}", f"d{j}", 0, 1000, 0.02)
+
+        assert W.demand_total_given == 2000
+        if decimated:
+            with pytest.warns(UserWarning, match="The actual demand generated for the simulation is 0 veh"):
+                W.finalize_scenario()
+        else:
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                W.finalize_scenario()
+            assert not any(["The actual demand generated" in str(x.message) for x in w])
+            assert len(W.VEHICLES)*W.DELTAN >= 1600
+
+    # Demand given by volume is counted as volume.
+    W = World(cpp=True, name="", deltan=5, tmax=2000, print_mode=0, random_seed=0)
+    W.addNode("o", 0, 0)
+    W.addNode("d", 1, 0)
+    W.addLink("l", "o", "d", length=1000)
+    W.adddemand_nodes2nodes2(["o"], ["d"], 0, 1000, volume=100)
+    W.adddemand_area2area2(0, 0, 0.5, 1, 0, 0.5, 0, 1000, volume=100)
+    W.adddemand_nodes2nodes2(["o"], ["d"], 0, 1000, flow=0.1)
+    assert W.demand_total_given == 300
+
+
 @pytest.mark.flaky(reruns=10)
 def test_area_stats():
 
