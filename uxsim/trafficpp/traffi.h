@@ -78,6 +78,7 @@ struct Node {
 
     // Reusable buffers for transfer() to avoid per-call allocation
     vector<Link *> _buf_outlinks_expanded;
+    vector<Link *> _buf_unique_outlinks;
     vector<Vehicle *> _buf_merging_vehs;
     vector<double> _buf_merge_priorities;
 
@@ -172,6 +173,7 @@ struct Link {
     // Node::transfer. Replaces the RUN pass pushing directly into the shared node buffer, so
     // per-link stages can run independently once parallelized.
     vector<Vehicle *> arrived_vehicles;
+    int waiting_for_trip_end_count = 0;
 
     double capacity_out;
     double capacity_out_remain;
@@ -221,7 +223,17 @@ struct Link {
         vector<int> signal_group={0});
 
     void update();
+    void update_step(size_t ts, bool compute_tt, double dt, double dn);
     void set_travel_time();
+    void set_travel_time_step(size_t ts, bool compute_tt);
+    inline bool has_signal_phase(int phase) const {
+        size_t n = signal_group.size();
+        if (n == 1) return signal_group[0] == phase;
+        for (size_t i = 0; i < n; i++){
+            if (signal_group[i] == phase) return true;
+        }
+        return false;
+    }
     void ensure_traveltime_real() const;
     double estimate_congestion_externality(int timestep);
     void change_free_flow_speed(double new_value);

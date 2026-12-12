@@ -159,11 +159,13 @@ void Node::generate(){
         veh->record_travel_time(nullptr, (double)w->timestep * w->delta_t);
 
         // Track visited nodes for no_cyclic_routing and link count for specified_route
-        const std::size_t required_traveled_nodes_size = w->nodes.size();
-        if (veh->_traveled_nodes.size() < required_traveled_nodes_size){
-            veh->_traveled_nodes.resize(required_traveled_nodes_size, false);
+        if (w->no_cyclic_routing){
+            const std::size_t required_traveled_nodes_size = w->nodes.size();
+            if (veh->_traveled_nodes.size() < required_traveled_nodes_size){
+                veh->_traveled_nodes.resize(required_traveled_nodes_size, false);
+            }
+            veh->_traveled_nodes[outlink->start_node->id] = true;
         }
-        veh->_traveled_nodes[outlink->start_node->id] = true;
         veh->_traveled_link_count++;
 
         // Lane assignment
@@ -239,33 +241,70 @@ void Node::flow_capacity_update(){
  */
 void Node::transfer(){
     // Aggregate the per-link arrival buffers (filled by the RUN system pass) into this node's
-    // incoming_vehicles. in_links are iterated in a fixed order; sorting by vehicle id below
-    // makes the final order independent of the aggregation order, reproducing the id-ordered
-    // fill of the original update() loop (which pushed arrivals in vehicle-id order).
+    // incoming_vehicles, and check whether any incoming link has a vehicle waiting for trip end.
+    bool any_waiting_end = false;
     for (auto inlink : in_links){
-        for (auto veh : inlink->arrived_vehicles){
-            incoming_vehicles.push_back(veh);
+        if (!inlink->arrived_vehicles.empty()){
+            for (auto veh : inlink->arrived_vehicles){
+                incoming_vehicles.push_back(veh);
+            }
+            inlink->arrived_vehicles.clear();
         }
-        inlink->arrived_vehicles.clear();
+        if (inlink->waiting_for_trip_end_count > 0){
+            any_waiting_end = true;
+        }
     }
-    if (incoming_vehicles.size() > 1){
+
+    if (incoming_vehicles.empty()){
+        if (any_waiting_end){
+            for (auto inlink : in_links){
+                if (inlink->waiting_for_trip_end_count <= 0) continue;
+                for (int lane = 0; lane < inlink->number_of_lanes; lane++){
+                    if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+                        inlink->vehicles.front()->end_trip();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Sort by vehicle id to reproduce the id-ordered fill of the original update() loop.
+    const size_t n_inc = incoming_vehicles.size();
+    if (n_inc == 2){
+        if (incoming_vehicles[1]->id < incoming_vehicles[0]->id){
+            std::swap(incoming_vehicles[0], incoming_vehicles[1]);
+        }
+    } else if (n_inc > 2 && n_inc <= 8){
+        for (size_t i = 1; i < n_inc; i++){
+            Vehicle *key = incoming_vehicles[i];
+            int key_id = key->id;
+            size_t j = i;
+            while (j > 0 && key_id < incoming_vehicles[j - 1]->id){
+                incoming_vehicles[j] = incoming_vehicles[j - 1];
+                j--;
+            }
+            incoming_vehicles[j] = key;
+        }
+    } else if (n_inc > 8){
         std::sort(incoming_vehicles.begin(), incoming_vehicles.end(),
                   [](Vehicle *a, Vehicle *b){ return a->id < b->id; });
-    }
-    // incoming_vehicles_requests mirrors incoming_vehicles (request == veh->route_next_link,
-    // set in the RUN system pass and unchanged since). Kept for the observable node member layout.
-    for (auto veh : incoming_vehicles){
-        incoming_vehicles_requests.push_back(veh->route_next_link);
     }
 
     // Build outlink list with repetition per lane (multi-lane gets more transfer attempts)
     _buf_outlinks_expanded.clear();
+    _buf_unique_outlinks.clear();
     auto &outlinks_expanded = _buf_outlinks_expanded;
+    auto &unique_outlinks = _buf_unique_outlinks;
     for (auto veh : incoming_vehicles){
-        if (veh->route_next_link != nullptr){
-            if (!contains(outlinks_expanded, veh->route_next_link)){
-                for (int i = 0; i < veh->route_next_link->number_of_lanes; i++){
-                    outlinks_expanded.push_back(veh->route_next_link);
+        Link *req = veh->route_next_link;
+        if (req != nullptr){
+            if (!contains(unique_outlinks, req)){
+                unique_outlinks.push_back(req);
+                for (int i = 0; i < req->number_of_lanes; i++){
+                    outlinks_expanded.push_back(req);
                 }
             }
         }
@@ -280,21 +319,29 @@ void Node::transfer(){
         }
     }
 
+    const double dn = w->delta_n;
+    const double dt = w->delta_t;
+    const size_t ts = w->timestep;
+    const double cur_time = (double)ts * dt;
+    const bool has_signal = (signal_intervals.size() > 1);
+    const bool hard_det = w->hard_deterministic_mode;
+    const bool no_cyclic = w->no_cyclic_routing;
+
     for (auto outlink : outlinks_expanded){
+        if (incoming_vehicles.empty()) break;
+
         // Multi-lane acceptance check
         bool can_accept = false;
-        if ((int)outlink->vehicles.size() < outlink->number_of_lanes){
+        const int ol_size = (int)outlink->vehicles.size();
+        const int ol_lanes = outlink->number_of_lanes;
+        if (ol_size < ol_lanes){
             can_accept = true;
         } else {
-            int idx = (int)outlink->vehicles.size() - outlink->number_of_lanes;
-            if (outlink->vehicles[idx]->x > outlink->delta_per_lane * w->delta_n){
+            if (outlink->vehicles[ol_size - ol_lanes]->x > outlink->delta_per_lane * dn){
                 can_accept = true;
             }
         }
-        if (outlink->capacity_in_remain < w->delta_n){
-            can_accept = false;
-        }
-        if (flow_capacity_remain < w->delta_n){
+        if (outlink->capacity_in_remain < dn || flow_capacity_remain < dn){
             can_accept = false;
         }
         if (!can_accept){
@@ -307,12 +354,14 @@ void Node::transfer(){
         auto &merging_vehs = _buf_merging_vehs;
         auto &merge_priorities = _buf_merge_priorities;
         for (auto veh : incoming_vehicles){
-            if (veh->route_next_link == outlink &&
-                    veh == veh->link->vehicles.front() &&
-                    veh->link->capacity_out_remain >= w->delta_n &&
-                    (contains(veh->link->signal_group, signal_phase) || signal_intervals.size() <= 1)){
-                merging_vehs.push_back(veh);
-                merge_priorities.push_back(veh->link ? veh->link->merge_priority : 1.0);
+            if (veh->route_next_link == outlink){
+                Link *il = veh->link;
+                if (veh == il->vehicles.front() &&
+                        il->capacity_out_remain >= dn &&
+                        (!has_signal || il->has_signal_phase(signal_phase))){
+                    merging_vehs.push_back(veh);
+                    merge_priorities.push_back(il->merge_priority);
+                }
             }
         }
         if (merging_vehs.empty()){
@@ -321,7 +370,7 @@ void Node::transfer(){
 
         // Pick one vehicle to merge
         Vehicle *chosen_veh = nullptr;
-        if (w->hard_deterministic_mode){
+        if (hard_det){
             int best_idx = 0;
             for (size_t i = 1; i < merge_priorities.size(); i++){
                 if (merge_priorities[i] > merge_priorities[best_idx]){
@@ -342,25 +391,25 @@ void Node::transfer(){
         Link *inlink = chosen_veh->link;
 
         // Update capacity
-        inlink->capacity_out_remain -= w->delta_n;
-        outlink->capacity_in_remain -= w->delta_n;
+        inlink->capacity_out_remain -= dn;
+        outlink->capacity_in_remain -= dn;
         if (flow_capacity >= 0.0){
-            flow_capacity_remain -= w->delta_n;
+            flow_capacity_remain -= dn;
         }
 
         // Cumulative curves
-        inlink->departure_curve[w->timestep] += w->delta_n;
-        outlink->arrival_curve[w->timestep] += w->delta_n;
+        inlink->departure_curve[ts] += dn;
+        outlink->arrival_curve[ts] += dn;
 
         // Record traveltime_real event (lazily materialized on read, matching Python's traveltime_actual slice update)
         {
-            double current_tt = (double)w->timestep * w->delta_t - chosen_veh->arrival_time_link;
-            int start_idx = (int)(chosen_veh->arrival_time_link / w->delta_t);
+            double current_tt = cur_time - chosen_veh->arrival_time_link;
+            int start_idx = (int)(chosen_veh->arrival_time_link / dt);
             if (start_idx < 0) start_idx = 0;
             inlink->traveltime_real_events.emplace_back(start_idx, current_tt);
         }
 
-        chosen_veh->arrival_time_link = (double)w->timestep * w->delta_t;
+        chosen_veh->arrival_time_link = cur_time;
 
         // Remove from old link
         inlink->vehicles.pop_front();
@@ -369,11 +418,13 @@ void Node::transfer(){
         chosen_veh->x = 0.0;
 
         // Track visited nodes for no_cyclic_routing and link count for specified_route
-        const std::size_t required_size = w->nodes.size();
-        if (chosen_veh->_traveled_nodes.size() < required_size){
-            chosen_veh->_traveled_nodes.resize(required_size, false);
+        if (no_cyclic){
+            const std::size_t required_size = w->nodes.size();
+            if (chosen_veh->_traveled_nodes.size() < required_size){
+                chosen_veh->_traveled_nodes.resize(required_size, false);
+            }
+            chosen_veh->_traveled_nodes[outlink->start_node->id] = true;
         }
-        chosen_veh->_traveled_nodes[outlink->start_node->id] = true;
         chosen_veh->_traveled_link_count++;
 
         if (chosen_veh->follower){
@@ -382,24 +433,24 @@ void Node::transfer(){
         chosen_veh->follower = nullptr;
 
         // Lane assignment on new link
-        if (!outlink->vehicles.empty()){
-            chosen_veh->lane = (outlink->vehicles.back()->lane + 1) % outlink->number_of_lanes;
+        const int cur_ol_size = (int)outlink->vehicles.size();
+        if (cur_ol_size > 0){
+            chosen_veh->lane = (outlink->vehicles.back()->lane + 1) % ol_lanes;
         } else {
             chosen_veh->lane = 0;
         }
 
         // Leader-Follower (leader is number_of_lanes positions back in the same lane)
         chosen_veh->leader = nullptr;
-        if ((int)outlink->vehicles.size() >= outlink->number_of_lanes){
-            int leader_idx = (int)outlink->vehicles.size() - outlink->number_of_lanes;
-            chosen_veh->leader = outlink->vehicles[leader_idx];
+        if (cur_ol_size >= ol_lanes){
+            chosen_veh->leader = outlink->vehicles[cur_ol_size - ol_lanes];
             chosen_veh->leader->follower = chosen_veh;
         }
 
         // Move-remain processing: carry residual distance to next link
         double x_next_mr = chosen_veh->move_remain * outlink->vmax / inlink->vmax;
         if (chosen_veh->leader != nullptr){
-            double x_cong = chosen_veh->leader->x_old - outlink->delta_per_lane * w->delta_n;
+            double x_cong = chosen_veh->leader->x_old - outlink->delta_per_lane * dn;
             if (x_cong < chosen_veh->x){
                 x_cong = chosen_veh->x;
             }
@@ -414,33 +465,40 @@ void Node::transfer(){
             x_next_mr = 0.0;
         }
         chosen_veh->x = x_next_mr;
-        chosen_veh->v += chosen_veh->x / w->delta_t;
+        chosen_veh->v += chosen_veh->x / dt;
         chosen_veh->move_remain = 0.0;
 
         // If the new front vehicle of inlink is waiting for trip end, let it end
-        if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+        if (inlink->waiting_for_trip_end_count > 0 && !inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
             inlink->vehicles.front()->end_trip();
         }
 
         outlink->vehicles.push_back(chosen_veh);
 
-        // Remove from incoming_vehicles
-        remove_from_vector(incoming_vehicles, chosen_veh);
-    }
-
-    // Process trip-end-waiting vehicles at the front of each inlink
-    for (auto inlink : in_links){
-        for (int lane = 0; lane < inlink->number_of_lanes; lane++){
-            if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
-                inlink->vehicles.front()->end_trip();
-            } else {
+        // Remove chosen_veh from incoming_vehicles (preserves id order)
+        for (size_t i = 0; i < incoming_vehicles.size(); i++){
+            if (incoming_vehicles[i] == chosen_veh){
+                incoming_vehicles.erase(incoming_vehicles.begin() + (ptrdiff_t)i);
                 break;
             }
         }
     }
 
+    // Process trip-end-waiting vehicles at the front of each inlink
+    if (any_waiting_end){
+        for (auto inlink : in_links){
+            if (inlink->waiting_for_trip_end_count <= 0) continue;
+            for (int lane = 0; lane < inlink->number_of_lanes; lane++){
+                if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+                    inlink->vehicles.front()->end_trip();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     incoming_vehicles.clear();
-    incoming_vehicles_requests.clear();
 }
 
 // -----------------------------------------------------------------------
@@ -535,29 +593,36 @@ Link::Link(
 /**
  * @brief Update link state and capacity.
  */
-void Link::update(){
-    set_travel_time();
+inline void Link::update_step(size_t ts, bool compute_tt, double dt, double dn){
+    set_travel_time_step(ts, compute_tt);
 
-    if (w->timestep != 0){
-        arrival_curve[w->timestep] = arrival_curve[w->timestep-1];
-        departure_curve[w->timestep] = departure_curve[w->timestep-1];
+    if (ts != 0){
+        arrival_curve[ts] = arrival_curve[ts - 1];
+        departure_curve[ts] = departure_curve[ts - 1];
     }
 
-    if (capacity_out < 10e9 ){
-        if (capacity_out_remain < w->delta_n * number_of_lanes){
-            capacity_out_remain += capacity_out*w->delta_t;
+    const double cap_limit = dn * number_of_lanes;
+    if (capacity_out < 10e9){
+        if (capacity_out_remain < cap_limit){
+            capacity_out_remain += capacity_out * dt;
         }
     } else {
         capacity_out_remain = 10e9;
     }
 
-    if (capacity_in < 10e9 ){
-        if (capacity_in_remain < w->delta_n * number_of_lanes){
-            capacity_in_remain += capacity_in*w->delta_t;
+    if (capacity_in < 10e9){
+        if (capacity_in_remain < cap_limit){
+            capacity_in_remain += capacity_in * dt;
         }
     } else {
         capacity_in_remain = 10e9;
     }
+}
+
+void Link::update(){
+    size_t ts = w->timestep;
+    bool compute_tt = (ts % (size_t)w->instantaneous_TT_timestep_interval == 0);
+    update_step(ts, compute_tt, w->delta_t, w->delta_n);
 }
 
 /**
@@ -592,29 +657,38 @@ int Link::count_vehicles_in_queue() const {
     return count;
 }
 
-void Link::set_travel_time(){
+inline void Link::set_travel_time_step(size_t ts, bool compute_tt){
     // Interval skipping: only compute fresh at intervals, otherwise copy previous value
-    if (w->timestep % w->instantaneous_TT_timestep_interval != 0){
-        if (w->timestep > 0){
-            traveltime_instant[w->timestep] = traveltime_instant[w->timestep - 1];
+    if (!compute_tt){
+        if (ts > 0){
+            traveltime_instant[ts] = traveltime_instant[ts - 1];
         }
         return;
     }
     // Instantaneous travel time = length / average speed
-    if (!vehicles.empty()){
+    const size_t n = vehicles.size();
+    if (n > 0){
+        Vehicle **queue = vehicles.begin();
         double vsum = 0.0;
-        for (auto veh : vehicles){
-            vsum += veh->v;
+        for (size_t i = 0; i < n; i++){
+            if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+            vsum += queue[i]->v;
         }
-        double avg_v = vsum / (double)vehicles.size();
+        double avg_v = vsum / (double)n;
         if (avg_v > 0.0){
-            traveltime_instant[w->timestep] = (double)length / avg_v;
-        }else{
-            traveltime_instant[w->timestep] = (double)length / (vmax / 100.0);
+            traveltime_instant[ts] = length / avg_v;
+        } else {
+            traveltime_instant[ts] = length / (vmax / 100.0);
         }
-    }else{
-        traveltime_instant[w->timestep] = (double)length / (double)vmax;
+    } else {
+        traveltime_instant[ts] = length / vmax;
     }
+}
+
+void Link::set_travel_time(){
+    size_t ts = w->timestep;
+    bool compute_tt = (ts % (size_t)w->instantaneous_TT_timestep_interval == 0);
+    set_travel_time_step(ts, compute_tt);
 }
 
 /**
@@ -757,7 +831,9 @@ Vehicle::Vehicle(
     route_choice_uncertainty = w->route_choice_uncertainty;
 
     // Incremental tracking for no_cyclic_routing and specified_route
-    _traveled_nodes.assign(w->nodes.size(), false);
+    if (w->no_cyclic_routing){
+        _traveled_nodes.assign(w->nodes.size(), false);
+    }
     _traveled_link_count = 0;
 
     log_size = 0;
@@ -822,7 +898,10 @@ __attribute__((noinline))
 void Vehicle::handle_link_end(World *w, Link *lk){
     if (lk->end_node == dest){
         // prepare for trip end (wait if not at front of link)
-        flag_waiting_for_trip_end = 1;
+        if (!flag_waiting_for_trip_end){
+            flag_waiting_for_trip_end = 1;
+            lk->waiting_for_trip_end_count++;
+        }
         if (lk->vehicles.front() == this){
             end_trip();
         }
@@ -830,7 +909,10 @@ void Vehicle::handle_link_end(World *w, Link *lk){
         // dead-end: abort trip
         flag_trip_aborted = 1;
         route_next_link = nullptr;
-        flag_waiting_for_trip_end = 1;
+        if (!flag_waiting_for_trip_end){
+            flag_waiting_for_trip_end = 1;
+            lk->waiting_for_trip_end_count++;
+        }
         if (lk->vehicles.front() == this){
             end_trip();
         }
@@ -916,9 +998,12 @@ void Vehicle::end_trip(){
     if (follower){
         follower->leader = nullptr;
     }
+    if (flag_waiting_for_trip_end){
+        link->waiting_for_trip_end_count--;
+        flag_waiting_for_trip_end = 0;
+    }
     link = nullptr;
     x = 0.0;
-    flag_waiting_for_trip_end = 0;
 
     if (flag_trip_aborted){
         state = vsABORT;
@@ -1889,11 +1974,12 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
         }
 
         for (int ts = start_ts; ts < end_ts; ts++){
-            // Link updates (per-link): Link::update() touches only its own time-indexed arrays
+            // Link updates (per-link): Link::update_step() touches only its own time-indexed arrays
             // and capacities, so it is entity-exclusive and independent of thread count.
+            const bool compute_tt = ((size_t)ts % (size_t)instantaneous_TT_timestep_interval == 0);
             #pragma omp for schedule(static)
             for (int i = 0; i < nlinks; i++){
-                links[i]->update();
+                links[i]->update_step((size_t)ts, compute_tt, dt, dn);
             }
 
             // Node generate + signal + capacity (per-node): a node's out_links are its exclusive
