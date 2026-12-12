@@ -1619,7 +1619,8 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
         node_pair_link[ln->start_node->id][ln->end_node->id] = ln->id;
     }
 
-    map<pair<int,int>, vector<vector<int>>> dict_routes;
+    // Flat 2D table of collected unique routes per OD pair (avoids O(log N^2) map lookups in the inner loop)
+    vector<vector<vector<int>>> grid_routes((size_t)nsize * (size_t)nsize);
     std::mt19937 local_rng(seed);
     std::uniform_real_distribution<double> rdist(0.0, 100.0);
 
@@ -1630,6 +1631,8 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
     // Weighted adjacency matrix, allocated once and reused.
     // Every iteration overwrites exactly the same (i,j) link cells; non-link cells stay 0.0, so reuse is bit-identical to reallocating a zero-filled matrix each time.
     vector<vector<double>> adj(nsize, vector<double>(nsize, 0.0));
+    vector<int> path;
+    const int nth = resolve_num_threads();
 
     while (true){
         // Build weighted adj matrix (free-flow on iter 0, random on subsequent)
@@ -1644,26 +1647,33 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
             }
         }
 
-        // All-pairs Dijkstra (results in rsa_next scratch buffer)
-        route_search_all(adj, 0.0);
+        // All-pairs Dijkstra using link-only O(E) adjacency extraction
+        double infty = 0.0;
+        route_search_all_prepare(adj, infty, true);
+        #pragma omp parallel if(nth > 1) num_threads(nth)
+        {
+            route_search_all_parallel_work(nsize, infty);
+        }
         const auto &next_hop = rsa_next;
 
         // Reconstruct paths and collect unique routes
         int total_routes = 0;
         int total_pairs = 0;
         for (int src = 0; src < nsize; src++){
+            const int *nh_src = next_hop[src].data();
+            size_t row_off = (size_t)src * (size_t)nsize;
             for (int dst = 0; dst < nsize; dst++){
                 if (src == dst) continue;
-                if (next_hop[src][dst] == -1) continue;
+                if (nh_src[dst] == -1) continue;
 
-                auto &routes = dict_routes[{src, dst}];
+                auto &routes = grid_routes[row_off + (size_t)dst];
                 total_pairs++;
                 total_routes += (int)routes.size();
 
                 if ((int)routes.size() >= k) continue;
 
                 // Reconstruct path as link IDs via next_hop chain
-                vector<int> path;
+                path.clear();
                 int cur = src;
                 bool valid = true;
                 while (cur != dst){
@@ -1679,7 +1689,7 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
 
                 // Check uniqueness
                 bool duplicate = false;
-                for (auto &existing : routes){
+                for (const auto &existing : routes){
                     if (existing == path){ duplicate = true; break; }
                 }
                 if (!duplicate){
@@ -1700,6 +1710,17 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
 
         iteration++;
         if (counter > 10) break;
+    }
+
+    map<pair<int,int>, vector<vector<int>>> dict_routes;
+    for (int src = 0; src < nsize; src++){
+        size_t row_off = (size_t)src * (size_t)nsize;
+        for (int dst = 0; dst < nsize; dst++){
+            auto &routes = grid_routes[row_off + (size_t)dst];
+            if (!routes.empty()){
+                dict_routes.emplace(std::make_pair(src, dst), std::move(routes));
+            }
+        }
     }
 
     return dict_routes;
