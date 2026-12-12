@@ -5,7 +5,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Find Python and nanobind for bindings
-find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+# SKBUILD_SABI_COMPONENT is set by scikit-build-core when wheel.py-api requests the stable ABI (Python >= 3.12), so the abi3 wheel links against the limited API.
+find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
 find_package(nanobind CONFIG REQUIRED)
 
 # OpenMP for the deterministic parallel main-loop stages. Not REQUIRED: when it is
@@ -15,7 +16,9 @@ find_package(OpenMP)
 
 # Python extension module
 # bindings.cpp includes traffi.cpp directly via #include
+# STABLE_ABI: on Python >= 3.12 build one abi3 extension usable by all later versions (nanobind ignores it on older Pythons, which get a version-specific extension).
 nanobind_add_module(uxsim_cpp
+    STABLE_ABI
     uxsim/trafficpp/bindings.cpp
 )
 

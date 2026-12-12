@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-  "scikit-build-core>=0.9",
+  "scikit-build-core>=0.10",
   "nanobind",
 ]
 build-backend = "scikit_build_core.build"
@@ -63,6 +63,8 @@ Issues = "https://github.com/toruseo/UXsim/issues"
 
 [tool.scikit-build]
 wheel.packages = ["uxsim"]
+# One abi3 wheel covers Python >= 3.12; older Pythons get version-specific wheels.
+wheel.py-api = "cp312"
 cmake.version = ">=3.15"
 build.targets = ["uxsim_cpp"]
 build.verbose = true
