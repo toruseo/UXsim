@@ -794,8 +794,8 @@ Vehicle::Vehicle(
     World *w,
     const string &vehicle_name,
     double departure_time,
-    const string &orig_name,
-    const string &dest_name)
+    Node *orig_node,
+    Node *dest_node)
     : link(nullptr),
       leader(nullptr),
       x(0.0),
@@ -810,26 +810,21 @@ Vehicle::Vehicle(
       lane(0),
       flag_waiting_for_trip_end(0),
       follower(nullptr),
-      dest(nullptr),
+      dest(dest_node),
       route_next_link(nullptr),
       route_choice_flag_on_link(0),
       trip_abort(1),
       arrival_time_link(0.0),
       name(vehicle_name),
       departure_time(departure_time),
-      orig(nullptr),
+      orig(orig_node),
       arrival_time(-1.0),
       travel_time(-1.0),
       flag_trip_aborted(0),
       route_adaptive(0.0),
-      route_choice_uncertainty(0.0),
+      route_choice_uncertainty(w->route_choice_uncertainty),
+      route_preference_size((int)w->links.size()),
       route_choice_principle(rcpDUO){
-    orig = w->nodes_map[orig_name];
-    dest = w->nodes_map[dest_name];
-
-    route_preference_size = (int)w->links.size();
-    route_choice_uncertainty = w->route_choice_uncertainty;
-
     // Incremental tracking for no_cyclic_routing and specified_route
     if (w->no_cyclic_routing){
         _traveled_nodes.assign(w->nodes.size(), false);
@@ -851,6 +846,14 @@ Vehicle::Vehicle(
     w->vehicles_living.push_back(this);
     w->vehicles_running.push_back(nullptr);
 }
+
+Vehicle::Vehicle(
+    World *w,
+    const string &vehicle_name,
+    double departure_time,
+    const string &orig_name,
+    const string &dest_name)
+    : Vehicle(w, vehicle_name, departure_time, w->nodes_map[orig_name], w->nodes_map[dest_name]){}
 
 /**
  * @brief Apply Newell's car-following model (computes x_next only).
@@ -1309,7 +1312,10 @@ World::World(
 World::~World(){
     // Reset writer to avoid calling into Python stdout during destruction
     writer = &std::cout;
-    for (auto veh : vehicles) delete veh;
+    for (auto veh : vehicles) {
+        if (!veh->pooled) delete veh;
+    }
+    vehicle_pool.destroy_all();
     for (auto ln : links) delete ln;
     for (auto nd : nodes) delete nd;
     vehicles.clear();
@@ -2243,19 +2249,34 @@ inline void add_demand(
     int ts_start = (int)(start_t / w->delta_t);
     int ts_end = (int)(end_t / w->delta_t);
     double demand = 0.0;
+    Node *orig_node = nullptr;
+    Node *dest_node = nullptr;
+    vector<Link *> links_pref;
+    bool resolved = false;
     for (int ts = ts_start; ts < ts_end; ts++){
         demand += flow * w->delta_t;
         while (demand >= (double)w->delta_n){
-            // create new vehicle
-            Vehicle *v = new Vehicle(
+            if (!resolved){
+                orig_node = w->nodes_map[orig_name];
+                dest_node = w->nodes_map[dest_name];
+                if (!links_preferred_str.empty()){
+                    links_pref.reserve(links_preferred_str.size());
+                    for (const auto &ln_str : links_preferred_str){
+                        links_pref.push_back(w->links_map[ln_str]);
+                    }
+                }
+                resolved = true;
+            }
+            // Allocate from World's contiguous VehiclePool slab
+            Vehicle *v = w->vehicle_pool.emplace(
                 w,
                 std::to_string(w->vehicle_id),
                 (double)ts * w->delta_t,
-                orig_name,
-                dest_name);
+                orig_node,
+                dest_node);
 
-            for (auto ln_str : links_preferred_str){
-                v->links_preferred.push_back(w->links_map[ln_str]);
+            if (!links_pref.empty()){
+                v->links_preferred = links_pref;
             }
 
             demand -= (double)w->delta_n;
