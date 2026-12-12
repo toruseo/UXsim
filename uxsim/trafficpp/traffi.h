@@ -78,6 +78,7 @@ struct Node {
 
     // Reusable buffers for transfer() to avoid per-call allocation
     vector<Link *> _buf_outlinks_expanded;
+    vector<Link *> _buf_unique_outlinks;
     vector<Vehicle *> _buf_merging_vehs;
     vector<double> _buf_merge_priorities;
 
@@ -172,6 +173,7 @@ struct Link {
     // Node::transfer. Replaces the RUN pass pushing directly into the shared node buffer, so
     // per-link stages can run independently once parallelized.
     vector<Vehicle *> arrived_vehicles;
+    int waiting_for_trip_end_count = 0;
 
     double capacity_out;
     double capacity_out_remain;
@@ -221,7 +223,17 @@ struct Link {
         vector<int> signal_group={0});
 
     void update();
+    void update_step(size_t ts, bool compute_tt, double dt, double dn);
     void set_travel_time();
+    void set_travel_time_step(size_t ts, bool compute_tt);
+    inline bool has_signal_phase(int phase) const {
+        size_t n = signal_group.size();
+        if (n == 1) return signal_group[0] == phase;
+        for (size_t i = 0; i < n; i++){
+            if (signal_group[i] == phase) return true;
+        }
+        return false;
+    }
     void ensure_traveltime_real() const;
     double estimate_congestion_externality(int timestep);
     void change_free_flow_speed(double new_value);
@@ -233,6 +245,58 @@ struct Link {
 // -----------------------------------------------------------------------
 // MARK: class Vehicle
 // -----------------------------------------------------------------------
+
+struct VehicleLogEntry {
+    double x;
+    double v;
+    double s;
+    int link;
+    int lane;
+};
+
+// Chunked append-only storage for RUN-state vehicle log entries.
+// Allocates 8 KB chunks (256 x 32 B) on demand so vehicles pay no upfront reserve and never reallocate/copy.
+class VehicleLogBuffer {
+public:
+    static constexpr size_t CHUNK_SHIFT = 8;
+    static constexpr size_t CHUNK_SIZE = 1u << CHUNK_SHIFT; // 256 entries = 8192 B
+    static constexpr size_t CHUNK_MASK = CHUNK_SIZE - 1;
+
+    VehicleLogBuffer() = default;
+    ~VehicleLogBuffer() {
+        for (auto *c : chunks) delete[] c;
+    }
+    VehicleLogBuffer(const VehicleLogBuffer &) = delete;
+    VehicleLogBuffer &operator=(const VehicleLogBuffer &) = delete;
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+
+    inline void push_back(const VehicleLogEntry &e) {
+        if (cur == cur_end) grow();
+        *cur++ = e;
+        count++;
+    }
+
+    inline const VehicleLogEntry &operator[](size_t i) const {
+        return chunks[i >> CHUNK_SHIFT][i & CHUNK_MASK];
+    }
+
+    const vector<VehicleLogEntry *> &get_chunks() const { return chunks; }
+
+private:
+    VehicleLogEntry *cur = nullptr;
+    VehicleLogEntry *cur_end = nullptr;
+    size_t count = 0;
+    vector<VehicleLogEntry *> chunks;
+
+    void grow() {
+        auto *chunk = new VehicleLogEntry[CHUNK_SIZE];
+        chunks.push_back(chunk);
+        cur = chunk;
+        cur_end = chunk + CHUNK_SIZE;
+    }
+};
 
 struct alignas(64) Vehicle {
     // The alignment keeps this block on one cache line, touched for every vehicle on a link in every timestep.
@@ -284,20 +348,21 @@ struct alignas(64) Vehicle {
     vector<bool> _traveled_nodes;       // _traveled_nodes[node_id] = true if visited
     int _traveled_link_count;           // number of distinct links traveled (for specified_route)
 
-    // Logging (pre-allocated, indexed by log_size)
-    vector<int> log_link;
-    vector<double> log_x;
-    vector<double> log_v;
-    vector<int> log_lane;
-    vector<double> log_s;  // spacing to leader on the same link (-1 if none)
-    size_t log_size;  // current number of log entries (used instead of push_back)
+    // Logging: only RUN entries are stored in log_run (HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters below).
+    VehicleLogBuffer log_run;
+    size_t log_size;  // total number of log entries (HOME + WAIT + RUN + END/ABORT)
 
-    // log_t / log_state are fully reconstructible from these scalars.
+    // log_t / log_state (and non-RUN -1 entries) are fully reconstructible from these scalars.
     // The log structure is always HOME x1, WAIT x log_wait_count, RUN x r, [END|ABORT] x log_end_count, with one entry per timestep after departure; the only exception is trip end (the update() path records the END entry in the same timestep as the immediately preceding RUN entry, so log_last_ts may duplicate the previous timestep).
     int log_first_ts;
     int log_last_ts;
     int log_wait_count;
     int log_end_count;   // single END/ABORT entry at tail, recorded by end_trip()
+    int log_run_start;   // log index of the first RUN entry (-1 if no RUN entry recorded yet)
+    int log_last_link_id; // last link id seen by log_append (initialized to -999)
+    // Link-entry transitions recorded at log_append time as (log_index, link_id) pairs.
+    // Eliminates full log scans in build_enter_log_data, flat ltl export, and dta_get_traveled_route.
+    vector<pair<int, int>> log_link_transitions;
 
     Vehicle(
         World *w,
@@ -311,11 +376,14 @@ struct alignas(64) Vehicle {
     // before the RUN update pass so leaders are read at their pre-move position (order-neutral).
     // car_follow_newell, update and log_data take the World as a parameter because the member w lies outside the first cache line.
     void car_follow_newell(const World *w);
+    void car_follow_newell_link(double vmax_dt, double gap_offset, double lk_len);
     // update() drives the HOME/WAIT/RUN/END state machine (structural parity with Python's
     // Vehicle.update). snap_leader is the pre-pass queue-position leader supplied by the RUN
     // pass so log_data() can reproduce the id-ordered leader-spacing read; nullptr for the
     // WAIT/HOME passes and the end_trip tail entry.
     void update(World *w, Vehicle *snap_leader = nullptr);
+    void update_run_body(World *w, Link *lk, double lk_len, double dt);
+    void handle_link_end(World *w, Link *lk);
     void route_next_link_choice(const vector<Link*>& linkset, std::mt19937 &rng);
     void enforce_route(vector<Link*> route);
     void record_travel_time(Link *link, double t);
@@ -414,6 +482,22 @@ struct World {
     vector<RouteArc> rsa_arcs;                       // flat adjacency, ascending target per node (rebuilt each call)
     vector<vector<double>> rsa_dist;                 // all-pairs distances
     vector<vector<int>> rsa_next;                    // all-pairs next-hop
+    // Cached unique sorted out-neighbors per node for O(E) adjacency extraction when adj only has link entries.
+    vector<size_t> rsa_target_start;
+    vector<int> rsa_targets;
+    int rsa_cached_nnodes = -1;
+    int rsa_cached_nlinks = -1;
+
+    // Transposed route_next cache and per-destination on-path link lists for duo_update_preference:
+    // duo_route_next_T[dest * nnodes + start] = route_next[start][dest].
+    // duo_on_path_links[dest] holds ascending link IDs on the shortest-path tree toward dest.
+    vector<int> duo_route_next_T;
+    vector<vector<int>> duo_on_path_links;
+    vector<int> duo_link_start_ids;
+    vector<int> duo_link_end_ids;
+    bool duo_route_next_T_valid = false;
+    int duo_cached_nnodes = -1;
+    int duo_cached_nlinks = -1;
 
     bool flag_initialized;
 
@@ -480,12 +564,17 @@ struct World {
     int resolve_num_threads() const;
 
     void duo_update_preference(double weight);
+    void duo_prepare_cache();
+    void duo_build_transpose_parallel_work();
+    void duo_update_preference_parallel_work(double weight);
     void route_choice_duo();
     void route_choice_duo_gradual();
 
     // All-pairs shortest path (Dijkstra from each source).
     // Results are written into rsa_dist / rsa_next.
     void route_search_all(const vector<vector<double>> &adj, double infty);
+    void route_search_all_prepare(const vector<vector<double>> &adj, double &infty, bool link_only = false);
+    void route_search_all_parallel_work(int nsize, double infty);
 
     // Enumerate k random routes between all reachable node pairs
     map<pair<int,int>, vector<vector<int>>>
@@ -527,19 +616,23 @@ struct World {
 
     // Compact flat SoA log for all vehicles. No home prepend — only actual log entries.
     // n_missing[i] = number of home timesteps before vehicle i's first log entry.
+    // Backing buffers are default-initialized unique_ptr<T[]> (no upfront zero-fill) and moved directly to numpy.
     struct CompactFlatLogs {
-        std::vector<double> log_t;
-        std::vector<double> log_x;
-        std::vector<double> log_v;
-        std::vector<int>    log_state;
-        std::vector<double> log_s;
-        std::vector<int>    log_lane;
-        std::vector<int>    log_link;
-        std::vector<size_t> offsets;      // size = vehicles.size() + 1
-        std::vector<int>    n_missing;    // size = vehicles.size()
-        std::vector<double> ltl_t;
-        std::vector<int>    ltl_id;
-        std::vector<size_t> ltl_offsets;  // size = vehicles.size() + 1
+        size_t total_log = 0;
+        size_t total_ltl = 0;
+        size_t n_vehicles = 0;
+        std::unique_ptr<double[]>  log_t;
+        std::unique_ptr<double[]>  log_x;
+        std::unique_ptr<double[]>  log_v;
+        std::unique_ptr<int[]>     log_state;
+        std::unique_ptr<double[]>  log_s;
+        std::unique_ptr<int[]>     log_lane;
+        std::unique_ptr<int[]>     log_link;
+        std::unique_ptr<int64_t[]> offsets;      // size = n_vehicles + 1
+        std::unique_ptr<int[]>     n_missing;    // size = n_vehicles
+        std::unique_ptr<double[]>  ltl_t;
+        std::unique_ptr<int[]>     ltl_id;
+        std::unique_ptr<int64_t[]> ltl_offsets;  // size = n_vehicles + 1
     };
     CompactFlatLogs build_all_vehicle_logs_flat_compact() const;
 

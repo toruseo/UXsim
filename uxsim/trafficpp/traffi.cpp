@@ -159,11 +159,13 @@ void Node::generate(){
         veh->record_travel_time(nullptr, (double)w->timestep * w->delta_t);
 
         // Track visited nodes for no_cyclic_routing and link count for specified_route
-        const std::size_t required_traveled_nodes_size = w->nodes.size();
-        if (veh->_traveled_nodes.size() < required_traveled_nodes_size){
-            veh->_traveled_nodes.resize(required_traveled_nodes_size, false);
+        if (w->no_cyclic_routing){
+            const std::size_t required_traveled_nodes_size = w->nodes.size();
+            if (veh->_traveled_nodes.size() < required_traveled_nodes_size){
+                veh->_traveled_nodes.resize(required_traveled_nodes_size, false);
+            }
+            veh->_traveled_nodes[outlink->start_node->id] = true;
         }
-        veh->_traveled_nodes[outlink->start_node->id] = true;
         veh->_traveled_link_count++;
 
         // Lane assignment
@@ -239,33 +241,70 @@ void Node::flow_capacity_update(){
  */
 void Node::transfer(){
     // Aggregate the per-link arrival buffers (filled by the RUN system pass) into this node's
-    // incoming_vehicles. in_links are iterated in a fixed order; sorting by vehicle id below
-    // makes the final order independent of the aggregation order, reproducing the id-ordered
-    // fill of the original update() loop (which pushed arrivals in vehicle-id order).
+    // incoming_vehicles, and check whether any incoming link has a vehicle waiting for trip end.
+    bool any_waiting_end = false;
     for (auto inlink : in_links){
-        for (auto veh : inlink->arrived_vehicles){
-            incoming_vehicles.push_back(veh);
+        if (!inlink->arrived_vehicles.empty()){
+            for (auto veh : inlink->arrived_vehicles){
+                incoming_vehicles.push_back(veh);
+            }
+            inlink->arrived_vehicles.clear();
         }
-        inlink->arrived_vehicles.clear();
+        if (inlink->waiting_for_trip_end_count > 0){
+            any_waiting_end = true;
+        }
     }
-    if (incoming_vehicles.size() > 1){
+
+    if (incoming_vehicles.empty()){
+        if (any_waiting_end){
+            for (auto inlink : in_links){
+                if (inlink->waiting_for_trip_end_count <= 0) continue;
+                for (int lane = 0; lane < inlink->number_of_lanes; lane++){
+                    if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+                        inlink->vehicles.front()->end_trip();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Sort by vehicle id to reproduce the id-ordered fill of the original update() loop.
+    const size_t n_inc = incoming_vehicles.size();
+    if (n_inc == 2){
+        if (incoming_vehicles[1]->id < incoming_vehicles[0]->id){
+            std::swap(incoming_vehicles[0], incoming_vehicles[1]);
+        }
+    } else if (n_inc > 2 && n_inc <= 8){
+        for (size_t i = 1; i < n_inc; i++){
+            Vehicle *key = incoming_vehicles[i];
+            int key_id = key->id;
+            size_t j = i;
+            while (j > 0 && key_id < incoming_vehicles[j - 1]->id){
+                incoming_vehicles[j] = incoming_vehicles[j - 1];
+                j--;
+            }
+            incoming_vehicles[j] = key;
+        }
+    } else if (n_inc > 8){
         std::sort(incoming_vehicles.begin(), incoming_vehicles.end(),
                   [](Vehicle *a, Vehicle *b){ return a->id < b->id; });
-    }
-    // incoming_vehicles_requests mirrors incoming_vehicles (request == veh->route_next_link,
-    // set in the RUN system pass and unchanged since). Kept for the observable node member layout.
-    for (auto veh : incoming_vehicles){
-        incoming_vehicles_requests.push_back(veh->route_next_link);
     }
 
     // Build outlink list with repetition per lane (multi-lane gets more transfer attempts)
     _buf_outlinks_expanded.clear();
+    _buf_unique_outlinks.clear();
     auto &outlinks_expanded = _buf_outlinks_expanded;
+    auto &unique_outlinks = _buf_unique_outlinks;
     for (auto veh : incoming_vehicles){
-        if (veh->route_next_link != nullptr){
-            if (!contains(outlinks_expanded, veh->route_next_link)){
-                for (int i = 0; i < veh->route_next_link->number_of_lanes; i++){
-                    outlinks_expanded.push_back(veh->route_next_link);
+        Link *req = veh->route_next_link;
+        if (req != nullptr){
+            if (!contains(unique_outlinks, req)){
+                unique_outlinks.push_back(req);
+                for (int i = 0; i < req->number_of_lanes; i++){
+                    outlinks_expanded.push_back(req);
                 }
             }
         }
@@ -280,21 +319,29 @@ void Node::transfer(){
         }
     }
 
+    const double dn = w->delta_n;
+    const double dt = w->delta_t;
+    const size_t ts = w->timestep;
+    const double cur_time = (double)ts * dt;
+    const bool has_signal = (signal_intervals.size() > 1);
+    const bool hard_det = w->hard_deterministic_mode;
+    const bool no_cyclic = w->no_cyclic_routing;
+
     for (auto outlink : outlinks_expanded){
+        if (incoming_vehicles.empty()) break;
+
         // Multi-lane acceptance check
         bool can_accept = false;
-        if ((int)outlink->vehicles.size() < outlink->number_of_lanes){
+        const int ol_size = (int)outlink->vehicles.size();
+        const int ol_lanes = outlink->number_of_lanes;
+        if (ol_size < ol_lanes){
             can_accept = true;
         } else {
-            int idx = (int)outlink->vehicles.size() - outlink->number_of_lanes;
-            if (outlink->vehicles[idx]->x > outlink->delta_per_lane * w->delta_n){
+            if (outlink->vehicles[ol_size - ol_lanes]->x > outlink->delta_per_lane * dn){
                 can_accept = true;
             }
         }
-        if (outlink->capacity_in_remain < w->delta_n){
-            can_accept = false;
-        }
-        if (flow_capacity_remain < w->delta_n){
+        if (outlink->capacity_in_remain < dn || flow_capacity_remain < dn){
             can_accept = false;
         }
         if (!can_accept){
@@ -307,12 +354,14 @@ void Node::transfer(){
         auto &merging_vehs = _buf_merging_vehs;
         auto &merge_priorities = _buf_merge_priorities;
         for (auto veh : incoming_vehicles){
-            if (veh->route_next_link == outlink &&
-                    veh == veh->link->vehicles.front() &&
-                    veh->link->capacity_out_remain >= w->delta_n &&
-                    (contains(veh->link->signal_group, signal_phase) || signal_intervals.size() <= 1)){
-                merging_vehs.push_back(veh);
-                merge_priorities.push_back(veh->link ? veh->link->merge_priority : 1.0);
+            if (veh->route_next_link == outlink){
+                Link *il = veh->link;
+                if (veh == il->vehicles.front() &&
+                        il->capacity_out_remain >= dn &&
+                        (!has_signal || il->has_signal_phase(signal_phase))){
+                    merging_vehs.push_back(veh);
+                    merge_priorities.push_back(il->merge_priority);
+                }
             }
         }
         if (merging_vehs.empty()){
@@ -321,7 +370,7 @@ void Node::transfer(){
 
         // Pick one vehicle to merge
         Vehicle *chosen_veh = nullptr;
-        if (w->hard_deterministic_mode){
+        if (hard_det){
             int best_idx = 0;
             for (size_t i = 1; i < merge_priorities.size(); i++){
                 if (merge_priorities[i] > merge_priorities[best_idx]){
@@ -342,25 +391,25 @@ void Node::transfer(){
         Link *inlink = chosen_veh->link;
 
         // Update capacity
-        inlink->capacity_out_remain -= w->delta_n;
-        outlink->capacity_in_remain -= w->delta_n;
+        inlink->capacity_out_remain -= dn;
+        outlink->capacity_in_remain -= dn;
         if (flow_capacity >= 0.0){
-            flow_capacity_remain -= w->delta_n;
+            flow_capacity_remain -= dn;
         }
 
         // Cumulative curves
-        inlink->departure_curve[w->timestep] += w->delta_n;
-        outlink->arrival_curve[w->timestep] += w->delta_n;
+        inlink->departure_curve[ts] += dn;
+        outlink->arrival_curve[ts] += dn;
 
         // Record traveltime_real event (lazily materialized on read, matching Python's traveltime_actual slice update)
         {
-            double current_tt = (double)w->timestep * w->delta_t - chosen_veh->arrival_time_link;
-            int start_idx = (int)(chosen_veh->arrival_time_link / w->delta_t);
+            double current_tt = cur_time - chosen_veh->arrival_time_link;
+            int start_idx = (int)(chosen_veh->arrival_time_link / dt);
             if (start_idx < 0) start_idx = 0;
             inlink->traveltime_real_events.emplace_back(start_idx, current_tt);
         }
 
-        chosen_veh->arrival_time_link = (double)w->timestep * w->delta_t;
+        chosen_veh->arrival_time_link = cur_time;
 
         // Remove from old link
         inlink->vehicles.pop_front();
@@ -369,11 +418,13 @@ void Node::transfer(){
         chosen_veh->x = 0.0;
 
         // Track visited nodes for no_cyclic_routing and link count for specified_route
-        const std::size_t required_size = w->nodes.size();
-        if (chosen_veh->_traveled_nodes.size() < required_size){
-            chosen_veh->_traveled_nodes.resize(required_size, false);
+        if (no_cyclic){
+            const std::size_t required_size = w->nodes.size();
+            if (chosen_veh->_traveled_nodes.size() < required_size){
+                chosen_veh->_traveled_nodes.resize(required_size, false);
+            }
+            chosen_veh->_traveled_nodes[outlink->start_node->id] = true;
         }
-        chosen_veh->_traveled_nodes[outlink->start_node->id] = true;
         chosen_veh->_traveled_link_count++;
 
         if (chosen_veh->follower){
@@ -382,24 +433,24 @@ void Node::transfer(){
         chosen_veh->follower = nullptr;
 
         // Lane assignment on new link
-        if (!outlink->vehicles.empty()){
-            chosen_veh->lane = (outlink->vehicles.back()->lane + 1) % outlink->number_of_lanes;
+        const int cur_ol_size = (int)outlink->vehicles.size();
+        if (cur_ol_size > 0){
+            chosen_veh->lane = (outlink->vehicles.back()->lane + 1) % ol_lanes;
         } else {
             chosen_veh->lane = 0;
         }
 
         // Leader-Follower (leader is number_of_lanes positions back in the same lane)
         chosen_veh->leader = nullptr;
-        if ((int)outlink->vehicles.size() >= outlink->number_of_lanes){
-            int leader_idx = (int)outlink->vehicles.size() - outlink->number_of_lanes;
-            chosen_veh->leader = outlink->vehicles[leader_idx];
+        if (cur_ol_size >= ol_lanes){
+            chosen_veh->leader = outlink->vehicles[cur_ol_size - ol_lanes];
             chosen_veh->leader->follower = chosen_veh;
         }
 
         // Move-remain processing: carry residual distance to next link
         double x_next_mr = chosen_veh->move_remain * outlink->vmax / inlink->vmax;
         if (chosen_veh->leader != nullptr){
-            double x_cong = chosen_veh->leader->x_old - outlink->delta_per_lane * w->delta_n;
+            double x_cong = chosen_veh->leader->x_old - outlink->delta_per_lane * dn;
             if (x_cong < chosen_veh->x){
                 x_cong = chosen_veh->x;
             }
@@ -414,33 +465,40 @@ void Node::transfer(){
             x_next_mr = 0.0;
         }
         chosen_veh->x = x_next_mr;
-        chosen_veh->v += chosen_veh->x / w->delta_t;
+        chosen_veh->v += chosen_veh->x / dt;
         chosen_veh->move_remain = 0.0;
 
         // If the new front vehicle of inlink is waiting for trip end, let it end
-        if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+        if (inlink->waiting_for_trip_end_count > 0 && !inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
             inlink->vehicles.front()->end_trip();
         }
 
         outlink->vehicles.push_back(chosen_veh);
 
-        // Remove from incoming_vehicles
-        remove_from_vector(incoming_vehicles, chosen_veh);
-    }
-
-    // Process trip-end-waiting vehicles at the front of each inlink
-    for (auto inlink : in_links){
-        for (int lane = 0; lane < inlink->number_of_lanes; lane++){
-            if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
-                inlink->vehicles.front()->end_trip();
-            } else {
+        // Remove chosen_veh from incoming_vehicles (preserves id order)
+        for (size_t i = 0; i < incoming_vehicles.size(); i++){
+            if (incoming_vehicles[i] == chosen_veh){
+                incoming_vehicles.erase(incoming_vehicles.begin() + (ptrdiff_t)i);
                 break;
             }
         }
     }
 
+    // Process trip-end-waiting vehicles at the front of each inlink
+    if (any_waiting_end){
+        for (auto inlink : in_links){
+            if (inlink->waiting_for_trip_end_count <= 0) continue;
+            for (int lane = 0; lane < inlink->number_of_lanes; lane++){
+                if (!inlink->vehicles.empty() && inlink->vehicles.front()->flag_waiting_for_trip_end){
+                    inlink->vehicles.front()->end_trip();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     incoming_vehicles.clear();
-    incoming_vehicles_requests.clear();
 }
 
 // -----------------------------------------------------------------------
@@ -535,29 +593,36 @@ Link::Link(
 /**
  * @brief Update link state and capacity.
  */
-void Link::update(){
-    set_travel_time();
+inline void Link::update_step(size_t ts, bool compute_tt, double dt, double dn){
+    set_travel_time_step(ts, compute_tt);
 
-    if (w->timestep != 0){
-        arrival_curve[w->timestep] = arrival_curve[w->timestep-1];
-        departure_curve[w->timestep] = departure_curve[w->timestep-1];
+    if (ts != 0){
+        arrival_curve[ts] = arrival_curve[ts - 1];
+        departure_curve[ts] = departure_curve[ts - 1];
     }
 
-    if (capacity_out < 10e9 ){
-        if (capacity_out_remain < w->delta_n * number_of_lanes){
-            capacity_out_remain += capacity_out*w->delta_t;
+    const double cap_limit = dn * number_of_lanes;
+    if (capacity_out < 10e9){
+        if (capacity_out_remain < cap_limit){
+            capacity_out_remain += capacity_out * dt;
         }
     } else {
         capacity_out_remain = 10e9;
     }
 
-    if (capacity_in < 10e9 ){
-        if (capacity_in_remain < w->delta_n * number_of_lanes){
-            capacity_in_remain += capacity_in*w->delta_t;
+    if (capacity_in < 10e9){
+        if (capacity_in_remain < cap_limit){
+            capacity_in_remain += capacity_in * dt;
         }
     } else {
         capacity_in_remain = 10e9;
     }
+}
+
+void Link::update(){
+    size_t ts = w->timestep;
+    bool compute_tt = (ts % (size_t)w->instantaneous_TT_timestep_interval == 0);
+    update_step(ts, compute_tt, w->delta_t, w->delta_n);
 }
 
 /**
@@ -592,29 +657,38 @@ int Link::count_vehicles_in_queue() const {
     return count;
 }
 
-void Link::set_travel_time(){
+inline void Link::set_travel_time_step(size_t ts, bool compute_tt){
     // Interval skipping: only compute fresh at intervals, otherwise copy previous value
-    if (w->timestep % w->instantaneous_TT_timestep_interval != 0){
-        if (w->timestep > 0){
-            traveltime_instant[w->timestep] = traveltime_instant[w->timestep - 1];
+    if (!compute_tt){
+        if (ts > 0){
+            traveltime_instant[ts] = traveltime_instant[ts - 1];
         }
         return;
     }
     // Instantaneous travel time = length / average speed
-    if (!vehicles.empty()){
+    const size_t n = vehicles.size();
+    if (n > 0){
+        Vehicle **queue = vehicles.begin();
         double vsum = 0.0;
-        for (auto veh : vehicles){
-            vsum += veh->v;
+        for (size_t i = 0; i < n; i++){
+            if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+            vsum += queue[i]->v;
         }
-        double avg_v = vsum / (double)vehicles.size();
+        double avg_v = vsum / (double)n;
         if (avg_v > 0.0){
-            traveltime_instant[w->timestep] = (double)length / avg_v;
-        }else{
-            traveltime_instant[w->timestep] = (double)length / (vmax / 100.0);
+            traveltime_instant[ts] = length / avg_v;
+        } else {
+            traveltime_instant[ts] = length / (vmax / 100.0);
         }
-    }else{
-        traveltime_instant[w->timestep] = (double)length / (double)vmax;
+    } else {
+        traveltime_instant[ts] = length / vmax;
     }
+}
+
+void Link::set_travel_time(){
+    size_t ts = w->timestep;
+    bool compute_tt = (ts % (size_t)w->instantaneous_TT_timestep_interval == 0);
+    set_travel_time_step(ts, compute_tt);
 }
 
 /**
@@ -757,7 +831,9 @@ Vehicle::Vehicle(
     route_choice_uncertainty = w->route_choice_uncertainty;
 
     // Incremental tracking for no_cyclic_routing and specified_route
-    _traveled_nodes.assign(w->nodes.size(), false);
+    if (w->no_cyclic_routing){
+        _traveled_nodes.assign(w->nodes.size(), false);
+    }
     _traveled_link_count = 0;
 
     log_size = 0;
@@ -765,15 +841,8 @@ Vehicle::Vehicle(
     log_last_ts = -1;
     log_wait_count = 0;
     log_end_count = 0;
-    if (w->vehicle_log_mode) {
-        // Reserve log arrays: total_timesteps + margin for extra log_data calls
-        size_t log_cap = w->total_timesteps + 10;
-        log_link.reserve(log_cap);
-        log_x.reserve(log_cap);
-        log_v.reserve(log_cap);
-        log_lane.reserve(log_cap);
-        log_s.reserve(log_cap);
-    }
+    log_run_start = -1;
+    log_last_link_id = -999;
 
     w->vehicles.push_back(this);
     w->vehicle_id++;
@@ -791,13 +860,13 @@ Vehicle::Vehicle(
  * independent of the intra-link processing order and of the OpenMP thread count. The leader is
  * this->leader (the maintained same-link leader pointer, nullptr once the leader leaves).
  */
-void Vehicle::car_follow_newell(const World *w){
+inline void Vehicle::car_follow_newell_link(double vmax_dt, double gap_offset, double lk_len){
     // free-flow
-    x_next = x + link->vmax * w->delta_t;
+    x_next = x + vmax_dt;
 
     // congested (use delta_per_lane for multi-lane car following)
     if (leader != nullptr){
-        double gap = leader->x - link->delta_per_lane * w->delta_n;
+        double gap = leader->x - gap_offset;
         if (gap < x){
             gap = x;
         }
@@ -812,9 +881,63 @@ void Vehicle::car_follow_newell(const World *w){
     }
 
     // clamp to link length, carry over residual as move_remain
-    if (x_next > link->length){
-        move_remain = x_next - link->length;
-        x_next = link->length;
+    if (x_next > lk_len){
+        move_remain = x_next - lk_len;
+        x_next = lk_len;
+    }
+}
+
+void Vehicle::car_follow_newell(const World *w){
+    car_follow_newell_link(link->vmax * w->delta_t, link->delta_per_lane * w->delta_n, link->length);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void Vehicle::handle_link_end(World *w, Link *lk){
+    if (lk->end_node == dest){
+        // prepare for trip end (wait if not at front of link)
+        if (!flag_waiting_for_trip_end){
+            flag_waiting_for_trip_end = 1;
+            lk->waiting_for_trip_end_count++;
+        }
+        if (lk->vehicles.front() == this){
+            end_trip();
+        }
+    } else if (lk->end_node->out_links.empty() && trip_abort == 1){
+        // dead-end: abort trip
+        flag_trip_aborted = 1;
+        route_next_link = nullptr;
+        if (!flag_waiting_for_trip_end){
+            flag_waiting_for_trip_end = 1;
+            lk->waiting_for_trip_end_count++;
+        }
+        if (lk->vehicles.front() == this){
+            end_trip();
+        }
+    } else {
+        // request link transfer (RUN-path route choice uses this link's RNG stream; the
+        // arrival is staged in this link's buffer, aggregated id-ordered in transfer)
+        route_next_link_choice(lk->end_node->out_links, w->link_rngs[lk->id]);
+        lk->arrived_vehicles.push_back(this);
+    }
+}
+
+inline void Vehicle::update_run_body(World *w, Link *lk, double lk_len, double dt){
+    // drive within the link
+    if (x == 0.0){
+        route_choice_flag_on_link = 0;
+    }
+
+    v = (x_next - x) / dt;
+    x_old = x;
+    x = x_next;
+
+    distance_traveled += x - x_old;
+
+    // at the end of the link
+    if (std::fabs(x - lk_len) < 1e-9){
+        handle_link_end(w, lk);
     }
 }
 
@@ -838,40 +961,7 @@ inline void Vehicle::update(World *w, Vehicle *snap_leader){
     } else if (state == vsWAIT){
         // wait in the vertical queue at the origin node (route pref update is World-level in C++)
     } else if (state == vsRUN){
-        // drive within the link
-        if (x == 0.0){
-            route_choice_flag_on_link = 0;
-        }
-
-        v = (x_next - x) / w->delta_t;
-        x_old = x;
-        x = x_next;
-
-        distance_traveled += x - x_old;
-
-        // at the end of the link
-        if (std::fabs(x - link->length) < 1e-9){
-            if (link->end_node == dest){
-                // prepare for trip end (wait if not at front of link)
-                flag_waiting_for_trip_end = 1;
-                if (link->vehicles.front() == this){
-                    end_trip();
-                }
-            } else if (link->end_node->out_links.empty() && trip_abort == 1){
-                // dead-end: abort trip
-                flag_trip_aborted = 1;
-                route_next_link = nullptr;
-                flag_waiting_for_trip_end = 1;
-                if (link->vehicles.front() == this){
-                    end_trip();
-                }
-            } else {
-                // request link transfer (RUN-path route choice uses this link's RNG stream; the
-                // arrival is staged in this link's buffer, aggregated id-ordered in transfer)
-                route_next_link_choice(link->end_node->out_links, w->link_rngs[link->id]);
-                link->arrived_vehicles.push_back(this);
-            }
-        }
+        update_run_body(w, link, link->length, w->delta_t);
     }
     // vsEND / vsABORT: nothing
 }
@@ -907,9 +997,12 @@ void Vehicle::end_trip(){
     if (follower){
         follower->leader = nullptr;
     }
+    if (flag_waiting_for_trip_end){
+        link->waiting_for_trip_end_count--;
+        flag_waiting_for_trip_end = 0;
+    }
     link = nullptr;
     x = 0.0;
-    flag_waiting_for_trip_end = 0;
 
     if (flag_trip_aborted){
         state = vsABORT;
@@ -1050,15 +1143,13 @@ void Vehicle::record_travel_time(Link *link, double t){
 
 /**
  * @brief Append one entry to the vehicle log.
- * Uses reserve'd arrays — push_back is O(1) with no reallocation.
- * log_size tracks actual count (vector::size() is equivalent but log_size avoids any ambiguity if resize was used elsewhere).
+ * Only RUN entries are stored in the chunked log_run buffer; HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters.
  */
 void Vehicle::log_append(Vehicle *snap_leader){
     if (log_size == 0) log_first_ts = (int)w->timestep;
     log_last_ts = (int)w->timestep;
-    if (state == vsWAIT) log_wait_count++;
-    if (state == vsEND || state == vsABORT) log_end_count++;
     if (state == vsRUN){
+        if (log_run_start < 0) log_run_start = (int)log_size;
         // Leader spacing reproduces the original id-ordered read even though the RUN pass is
         // per-link front-to-back. snap_leader is the pre-pass queue-position leader: a lower-id
         // leader was updated before self, so self saw its post-move x (or, if it end_trip()'d,
@@ -1074,17 +1165,16 @@ void Vehicle::log_append(Vehicle *snap_leader){
                 spacing = snap_leader->x_old - x;
             }
         }
-        log_link.push_back(link ? link->id : -1);
-        log_x.push_back(x);
-        log_v.push_back(v);
-        log_lane.push_back(lane);
-        log_s.push_back(spacing);
-    } else {
-        log_link.push_back(-1);
-        log_x.push_back(-1);
-        log_v.push_back(-1);
-        log_lane.push_back(-1);
-        log_s.push_back(-1.0);
+        int lid = link ? link->id : -1;
+        if (lid >= 0 && lid != log_last_link_id){
+            log_link_transitions.emplace_back((int)log_size, lid);
+            log_last_link_id = lid;
+        }
+        log_run.push_back({x, v, spacing, lid, lane});
+    } else if (state == vsWAIT){
+        log_wait_count++;
+    } else if (state == vsEND || state == vsABORT){
+        log_end_count++;
     }
     log_size++;
 }
@@ -1332,111 +1422,189 @@ struct RouteQueueLater {
     }
 };
 
-void World::route_search_all(const vector<vector<double>> &adj, double infty) {
+void World::route_search_all_prepare(const vector<vector<double>> &adj, double &infty, bool link_only) {
     int nsize = (int)adj.size();
     if (std::fabs(infty) < 1e-9) {
         infty = std::numeric_limits<double>::infinity();
     }
 
     // Build the flat adjacency into reused scratch buffers.
-    // The `adj[i][j] > 0.0` edge filter runs on every call, so positive cells that are not links act as edges.
     rsa_arc_start.resize(nsize + 1);
     rsa_arcs.clear();
-    for (int i = 0; i < nsize; i++) {
-        rsa_arc_start[i] = rsa_arcs.size();
-        const auto &adji = adj[i];
-        for (int j = 0; j < nsize; j++) {
-            if (adji[j] > 0.0) {
-                rsa_arcs.push_back({adji[j], j});
+    if (link_only && nsize == (int)nodes.size()) {
+        int nlinks = (int)links.size();
+        if (rsa_cached_nnodes != nsize || rsa_cached_nlinks != nlinks) {
+            rsa_target_start.resize(nsize + 1);
+            rsa_targets.clear();
+            rsa_targets.reserve(nlinks);
+            vector<int> tmp;
+            for (int i = 0; i < nsize; i++) {
+                rsa_target_start[i] = rsa_targets.size();
+                tmp.clear();
+                for (Link *ln : nodes[i]->out_links) {
+                    tmp.push_back(ln->end_node->id);
+                }
+                if (tmp.size() > 1) {
+                    std::sort(tmp.begin(), tmp.end());
+                    tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
+                }
+                for (int j : tmp) rsa_targets.push_back(j);
+            }
+            rsa_target_start[nsize] = rsa_targets.size();
+            rsa_cached_nnodes = nsize;
+            rsa_cached_nlinks = nlinks;
+        }
+        const size_t *tstart = rsa_target_start.data();
+        const int *targets = rsa_targets.data();
+        for (int i = 0; i < nsize; i++) {
+            rsa_arc_start[i] = rsa_arcs.size();
+            const double *adji = adj[i].data();
+            for (size_t k = tstart[i]; k < tstart[i + 1]; k++) {
+                int j = targets[k];
+                double w = adji[j];
+                if (w > 0.0) {
+                    rsa_arcs.push_back({w, j});
+                }
+            }
+        }
+    } else {
+        // General path: the `adj[i][j] > 0.0` edge filter runs on every cell, so positive cells that are not links act as edges.
+        for (int i = 0; i < nsize; i++) {
+            rsa_arc_start[i] = rsa_arcs.size();
+            const auto &adji = adj[i];
+            for (int j = 0; j < nsize; j++) {
+                if (adji[j] > 0.0) {
+                    rsa_arcs.push_back({adji[j], j});
+                }
             }
         }
     }
     rsa_arc_start[nsize] = rsa_arcs.size();
-    const size_t *arc_start = rsa_arc_start.data();
-    const RouteArc *arcs = rsa_arcs.data();
 
-    // Reset dist / next-hop buffers to infty / -1.
+    // Only size the outer vectors here; each row is allocated/initialized in parallel inside route_search_all_parallel_work.
     rsa_dist.resize(nsize);
     rsa_next.resize(nsize);
-    for (int i = 0; i < nsize; i++) {
-        rsa_dist[i].assign(nsize, infty);
-        rsa_next[i].assign(nsize, -1);
-    }
+}
 
-    // Dijkstra from each source node.
-    // Each source writes only its own rsa_dist[start] / rsa_next[start] rows and the adjacency is read-only here, so the source loop is parallel-safe with a per-thread queue.
-    // The result is independent of thread count.
-    #pragma omp parallel num_threads(resolve_num_threads())
-    {
-        // Every arc pushes at most once and the source adds one entry, so the buffer cannot overflow.
-        vector<RouteQueueEntry> queue(rsa_arcs.size() + 1);
-        RouteQueueEntry *q = queue.data();
-        #pragma omp for schedule(static)
-        for (int start = 0; start < nsize; start++) {
-            double *dstart = rsa_dist[start].data();
-            int *nhstart = rsa_next[start].data();
-            dstart[start] = 0.0;
-            nhstart[start] = start;
+void World::route_search_all_parallel_work(int nsize, double infty) {
+    const size_t *arc_start = rsa_arc_start.data();
+    const RouteArc *arcs = rsa_arcs.data();
+    const double neg_inf = -std::numeric_limits<double>::infinity();
+    // Every arc pushes at most once plus one sentinel slot at index 0.
+    vector<RouteQueueEntry> queue(rsa_arcs.size() + 2);
+    RouteQueueEntry *q = queue.data();
+    #pragma omp for schedule(static)
+    for (int start = 0; start < nsize; start++) {
+        rsa_dist[start].assign(nsize, infty);
+        rsa_next[start].assign(nsize, -1);
+        double *dstart = rsa_dist[start].data();
+        int *nhstart = rsa_next[start].data();
+        dstart[start] = 0.0;
+        nhstart[start] = start;
 
-            // q[head..tail) holds the live entries in ascending (distance, node id) order, which is also a valid binary min-heap.
-            // Road networks push in nearly ascending order, so inserting from the tail moves few entries.
-            // When the entries searched and moved exceed their budget of 1024 plus 32 per insertion, the same array continues as a heap for the rest of this source.
-            size_t head = 0;
-            size_t tail = 1;
-            q[0] = {0.0, start};
-            bool sorted = true;
-            long long shift_credit = 1024;
+        // q[head..tail) holds the live entries in ascending (distance, node id) order, which is also a valid binary min-heap.
+        // q[head - 1] always holds the sentinel {-inf, -1} during the sorted phase, removing the `i > head` check from insertion.
+        size_t head = 1;
+        size_t tail = 1;
+        q[0] = {neg_inf, -1};
+        long long shift_credit = 1024;
 
-            while (head < tail) {
-                RouteQueueEntry top;
-                if (sorted) {
-                    top = q[head++];
-                } else {
-                    std::pop_heap(q + head, q + tail, RouteQueueLater());
-                    top = q[--tail];
-                    // A push needs a strict improvement, so only the newest entry of a node matches dstart.
-                    if (top.d > dstart[top.node]) continue;
+        // Pre-expand the source node so the main loops never branch on (current == start).
+        for (size_t e = arc_start[start]; e < arc_start[start + 1]; e++) {
+            int next = arcs[e].to;
+            double new_dist = arcs[e].weight;
+            if (new_dist < dstart[next]) {
+                dstart[next] = new_dist;
+                nhstart[next] = next;
+                RouteQueueEntry entry{new_dist, next};
+                size_t i = tail++;
+                while (route_queue_less(entry, q[i - 1])) {
+                    q[i] = q[i - 1];
+                    i--;
                 }
-                int current = top.node;
-                double dcur = top.d;
-                int hop = nhstart[current];
+                q[i] = entry;
+                shift_credit += 32 - (long long)(tail - 1 - i);
+            }
+        }
 
-                // Explore neighbors via the flat adjacency
-                for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
-                    int next = arcs[e].to;
-                    double new_dist = dcur + arcs[e].weight;
-                    double old_dist = dstart[next];
-                    if (new_dist < old_dist) {
-                        dstart[next] = new_dist;
-                        // Update next hop
-                        nhstart[next] = (current == start) ? next : hop;
-                        RouteQueueEntry entry{new_dist, next};
-                        if (sorted) {
-                            // Distances pop in ascending order, so a settled node cannot improve and a node reached earlier is still in the array.
-                            // Its entry is replaced, which keeps one entry per node in the array.
-                            size_t i;
-                            if (old_dist == infty) {
-                                i = tail++;
-                            } else {
-                                i = tail - 1;
-                                while (q[i].node != next) i--;
+        // Phase 1: sorted array queue (optimal for road networks where pushes arrive nearly sorted).
+        while (head < tail && shift_credit >= 0) {
+            RouteQueueEntry top = q[head];
+            q[head] = {neg_inf, -1};
+            head++;
+            int current = top.node;
+            double dcur = top.d;
+            int hop = nhstart[current];
+
+            for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
+                int next = arcs[e].to;
+                double new_dist = dcur + arcs[e].weight;
+                double old_dist = dstart[next];
+                if (new_dist < old_dist) {
+                    dstart[next] = new_dist;
+                    nhstart[next] = hop;
+                    RouteQueueEntry entry{new_dist, next};
+                    size_t i;
+                    if (old_dist == infty) {
+                        i = tail++;
+                    } else {
+                        i = tail - 1;
+                        while (q[i].node != next) i--;
+                    }
+                    while (route_queue_less(entry, q[i - 1])) {
+                        q[i] = q[i - 1];
+                        i--;
+                    }
+                    q[i] = entry;
+                    shift_credit += 32 - (long long)(tail - 1 - i);
+                    if (shift_credit < 0) {
+                        // q[head..tail) is sorted ascending, hence already a valid min-heap; finish remaining arcs of `current` in heap mode.
+                        for (e++; e < arc_start[current + 1]; e++) {
+                            int next2 = arcs[e].to;
+                            double new_dist2 = dcur + arcs[e].weight;
+                            if (new_dist2 < dstart[next2]) {
+                                dstart[next2] = new_dist2;
+                                nhstart[next2] = hop;
+                                q[tail++] = {new_dist2, next2};
+                                std::push_heap(q + head, q + tail, RouteQueueLater());
                             }
-                            while (i > head && route_queue_less(entry, q[i - 1])) {
-                                q[i] = q[i - 1];
-                                i--;
-                            }
-                            q[i] = entry;
-                            // tail - 1 - i counts the entries searched and the entries moved.
-                            shift_credit += 32 - (long long)(tail - 1 - i);
-                            if (shift_credit < 0) sorted = false;
-                        } else {
-                            q[tail++] = entry;
-                            std::push_heap(q + head, q + tail, RouteQueueLater());
                         }
+                        break;
                     }
                 }
             }
         }
+
+        // Phase 2: binary min-heap fallback when shift budget is exhausted.
+        while (head < tail) {
+            std::pop_heap(q + head, q + tail, RouteQueueLater());
+            RouteQueueEntry top = q[--tail];
+            int current = top.node;
+            double dcur = top.d;
+            if (dcur > dstart[current]) continue;
+            int hop = nhstart[current];
+
+            for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
+                int next = arcs[e].to;
+                double new_dist = dcur + arcs[e].weight;
+                if (new_dist < dstart[next]) {
+                    dstart[next] = new_dist;
+                    nhstart[next] = hop;
+                    q[tail++] = {new_dist, next};
+                    std::push_heap(q + head, q + tail, RouteQueueLater());
+                }
+            }
+        }
+    }
+}
+
+void World::route_search_all(const vector<vector<double>> &adj, double infty) {
+    int nsize = (int)adj.size();
+    route_search_all_prepare(adj, infty, false);
+    int nth = resolve_num_threads();
+    #pragma omp parallel if(nth > 1) num_threads(nth)
+    {
+        route_search_all_parallel_work(nsize, infty);
     }
 }
 
@@ -1450,7 +1618,8 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
         node_pair_link[ln->start_node->id][ln->end_node->id] = ln->id;
     }
 
-    map<pair<int,int>, vector<vector<int>>> dict_routes;
+    // Flat 2D table of collected unique routes per OD pair (avoids O(log N^2) map lookups in the inner loop)
+    vector<vector<vector<int>>> grid_routes((size_t)nsize * (size_t)nsize);
     std::mt19937 local_rng(seed);
     std::uniform_real_distribution<double> rdist(0.0, 100.0);
 
@@ -1461,6 +1630,8 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
     // Weighted adjacency matrix, allocated once and reused.
     // Every iteration overwrites exactly the same (i,j) link cells; non-link cells stay 0.0, so reuse is bit-identical to reallocating a zero-filled matrix each time.
     vector<vector<double>> adj(nsize, vector<double>(nsize, 0.0));
+    vector<int> path;
+    const int nth = resolve_num_threads();
 
     while (true){
         // Build weighted adj matrix (free-flow on iter 0, random on subsequent)
@@ -1475,26 +1646,33 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
             }
         }
 
-        // All-pairs Dijkstra (results in rsa_next scratch buffer)
-        route_search_all(adj, 0.0);
+        // All-pairs Dijkstra using link-only O(E) adjacency extraction
+        double infty = 0.0;
+        route_search_all_prepare(adj, infty, true);
+        #pragma omp parallel if(nth > 1) num_threads(nth)
+        {
+            route_search_all_parallel_work(nsize, infty);
+        }
         const auto &next_hop = rsa_next;
 
         // Reconstruct paths and collect unique routes
         int total_routes = 0;
         int total_pairs = 0;
         for (int src = 0; src < nsize; src++){
+            const int *nh_src = next_hop[src].data();
+            size_t row_off = (size_t)src * (size_t)nsize;
             for (int dst = 0; dst < nsize; dst++){
                 if (src == dst) continue;
-                if (next_hop[src][dst] == -1) continue;
+                if (nh_src[dst] == -1) continue;
 
-                auto &routes = dict_routes[{src, dst}];
+                auto &routes = grid_routes[row_off + (size_t)dst];
                 total_pairs++;
                 total_routes += (int)routes.size();
 
                 if ((int)routes.size() >= k) continue;
 
                 // Reconstruct path as link IDs via next_hop chain
-                vector<int> path;
+                path.clear();
                 int cur = src;
                 bool valid = true;
                 while (cur != dst){
@@ -1510,7 +1688,7 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
 
                 // Check uniqueness
                 bool duplicate = false;
-                for (auto &existing : routes){
+                for (const auto &existing : routes){
                     if (existing == path){ duplicate = true; break; }
                 }
                 if (!duplicate){
@@ -1533,44 +1711,114 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
         if (counter > 10) break;
     }
 
+    map<pair<int,int>, vector<vector<int>>> dict_routes;
+    for (int src = 0; src < nsize; src++){
+        size_t row_off = (size_t)src * (size_t)nsize;
+        for (int dst = 0; dst < nsize; dst++){
+            auto &routes = grid_routes[row_off + (size_t)dst];
+            if (!routes.empty()){
+                dict_routes.emplace(std::make_pair(src, dst), std::move(routes));
+            }
+        }
+    }
+
     return dict_routes;
 }
 
-void World::duo_update_preference(double weight){
-    // Per-destination: route_preference[k] and route_pref_active[k] are exclusive to dest k and route_next is read-only here.
-    // So the destination loop is parallel-safe and independent of thread count.
+void World::duo_prepare_cache(){
     int nnodes = (int)nodes.size();
     int nlinks = (int)links.size();
-    vector<const int *> start_rows(nlinks);
-    vector<int> end_ids(nlinks);
-    for (int l = 0; l < nlinks; l++){
-        start_rows[l] = route_next[links[l]->start_node->id].data();
-        end_ids[l] = links[l]->end_node->id;
+    if (duo_cached_nlinks != nlinks){
+        duo_link_start_ids.resize(nlinks);
+        duo_link_end_ids.resize(nlinks);
+        for (int l = 0; l < nlinks; l++){
+            duo_link_start_ids[l] = links[l]->start_node->id;
+            duo_link_end_ids[l] = links[l]->end_node->id;
+        }
+        duo_cached_nlinks = nlinks;
+        duo_route_next_T_valid = false;
     }
-    #pragma omp parallel for schedule(static) num_threads(resolve_num_threads())
+    if (duo_cached_nnodes != nnodes){
+        duo_route_next_T.resize((size_t)nnodes * (size_t)nnodes);
+        duo_on_path_links.resize(nnodes);
+        duo_cached_nnodes = nnodes;
+        duo_route_next_T_valid = false;
+    }
+}
+
+void World::duo_build_transpose_parallel_work(){
+    int nnodes = (int)nodes.size();
+    int nlinks = (int)links.size();
+    constexpr int TILE = 32;
+    int nblocks = (nnodes + TILE - 1) / TILE;
+    int *rn_T = duo_route_next_T.data();
+    const int *l_start = duo_link_start_ids.data();
+    const int *l_end = duo_link_end_ids.data();
+    #pragma omp for schedule(static)
+    for (int bk = 0; bk < nblocks; bk++){
+        int k0 = bk * TILE;
+        int k1 = std::min(k0 + TILE, nnodes);
+        for (int s0 = 0; s0 < nnodes; s0 += TILE){
+            int s1 = std::min(s0 + TILE, nnodes);
+            for (int s = s0; s < s1; s++){
+                const int *rn_s = route_next[s].data();
+                for (int k = k0; k < k1; k++){
+                    rn_T[(size_t)k * (size_t)nnodes + (size_t)s] = rn_s[k];
+                }
+            }
+        }
+        for (int k = k0; k < k1; k++){
+            const int *rn_col = rn_T + (size_t)k * (size_t)nnodes;
+            auto &opl = duo_on_path_links[k];
+            opl.clear();
+            for (int lid = 0; lid < nlinks; lid++){
+                if (rn_col[l_start[lid]] == l_end[lid]){
+                    opl.push_back(lid);
+                }
+            }
+        }
+    }
+}
+
+void World::duo_update_preference_parallel_work(double weight){
+    int nnodes = (int)nodes.size();
+    int nlinks = (int)links.size();
+    #pragma omp for schedule(static)
     for (int k = 0; k < nnodes; k++){
-        auto &pref = route_preference[k];
+        double *pref = route_preference[k].data();
+        const auto &opl = duo_on_path_links[k];
 
         // psum==0.0 iff route_preference[k] has never been reinforced.
         // Tracked incrementally via route_pref_active[k] to avoid an O(links) sum here.
-        double w_tmp = weight;
         if (!route_pref_active[k]){
-            w_tmp = 1; //initialize with deterministic shortest path
-        }
-
-        // For each link in the world, update preference
-        bool reinforced = false;
-        for (int lid = 0; lid < nlinks; lid++){
-            if (start_rows[lid][k] == end_ids[lid]){
-                pref[lid] = (1.0 - w_tmp) * pref[lid] + w_tmp;
-                reinforced = true;
-            }else{
-                pref[lid] = (1.0 - w_tmp) * pref[lid];
+            std::fill_n(pref, nlinks, 0.0);
+            for (int lid : opl){
+                pref[lid] = 1.0;
             }
+            if (!opl.empty()) route_pref_active[k] = 1;
+        } else {
+            const double keep = 1.0 - weight;
+            for (int lid = 0; lid < nlinks; lid++){
+                pref[lid] = keep * pref[lid];
+            }
+            for (int lid : opl){
+                pref[lid] += weight;
+            }
+            if (!opl.empty()) route_pref_active[k] = 1;
         }
-        // A reinforced on-path link makes route_preference[k] strictly positive.
-        if (reinforced) route_pref_active[k] = 1;
     }
+}
+
+void World::duo_update_preference(double weight){
+    duo_prepare_cache();
+    bool need_T = !duo_route_next_T_valid;
+    int nth = resolve_num_threads();
+    #pragma omp parallel if(nth > 1) num_threads(nth)
+    {
+        if (need_T) duo_build_transpose_parallel_work();
+        duo_update_preference_parallel_work(weight);
+    }
+    duo_route_next_T_valid = true;
 }
 
 /**
@@ -1713,164 +1961,226 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
         }
     }
 
-    for (timestep = start_ts; timestep < end_ts; timestep++){
-        time = timestep*delta_t;
+    const int nlinks = (int)links.size();
+    const int nnodes = (int)nodes.size();
+    const int nthreads = resolve_num_threads();
+    const double dt = delta_t;
+    const double dn = delta_n;
+    const bool log_mode = vehicle_log_mode;
+    const bool state_overridden = vehicle_state_overridden;
 
-        // Progress header and initial line at t=0 (same as Python's exec_simulation)
-        if (print_mode == 1 && timestep == 0){
-            (*writer) << "      time| # of vehicles| ave speed| computation time" << endl;
-            print_progress_line(time);
-        }
+    // Exceptions thrown by route_next_link_choice (specified_route) are captured per stage
+    // (smallest entity id wins, for determinism) and rethrown after the parallel region.
+    std::exception_ptr gen_exc; int gen_exc_id = INT_MAX;
+    std::exception_ptr run_exc; int run_exc_id = INT_MAX;
 
-        int nlinks = (int)links.size();
-        int nnodes = (int)nodes.size();
+    // Shared scratch for route_search_all / duo_update_preference across timesteps inside the single parallel region.
+    double rsa_infty = 0.0;
+    bool duo_need_transpose = false;
 
-        // All entity-exclusive timestep stages run inside a single parallel region to keep the
-        // OpenMP setup/barrier overhead low (one region per timestep instead of one per stage;
-        // this keeps the 1-thread path lean). Each `omp for` has an implicit barrier, so the
-        // stage order (update -> generate -> transfer -> RUN -> WAIT) and its data dependencies
-        // are preserved. The serial transfer runs in an `omp single`. Exceptions thrown by
-        // route_next_link_choice (specified_route) are captured per stage (smallest entity id
-        // wins, for determinism) and rethrown after the region, since an exception must never
-        // cross the OpenMP boundary.
-        std::exception_ptr gen_exc; int gen_exc_id = INT_MAX;
-        std::exception_ptr run_exc; int run_exc_id = INT_MAX;
-        #pragma omp parallel num_threads(resolve_num_threads())
-        {
-        // Link updates (per-link): Link::update() touches only its own time-indexed arrays
-        // and capacities, so it is entity-exclusive and independent of thread count.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nlinks; i++){
-            links[i]->update();
-        }
-
-        // Node generate + signal + capacity (per-node): a node's out_links are its exclusive
-        // property (a link has a single start_node), and generate() uses this node's RNG
-        // stream; signal/capacity touch only this node.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nnodes; i++){
-            Node *nd = nodes[i];
-            try {
-                nd->generate();
-            } catch (...) {
-                #pragma omp critical (aos_exc)
-                { if (nd->id < gen_exc_id){ gen_exc_id = nd->id; gen_exc = std::current_exception(); } }
-            }
-            nd->signal_update();
-            nd->flow_capacity_update();
-        }
-
-        // Node transfer: serial. Serial id-ordered node processing has a sequential visibility
-        // semantics (a node's acceptance decisions are seen by later nodes through the shared
-        // out-link queues), matching Python; parallelizing it would break bit identity.
+    // Single parallel region spanning the entire timestep loop eliminates per-step fork/join overhead.
+    // When nthreads <= 1, if(nthreads > 1) bypasses OpenMP runtime overhead completely.
+    #pragma omp parallel if(nthreads > 1) num_threads(nthreads)
+    {
         #pragma omp single
         {
-            for (auto nd : nodes){
-                nd->transfer();
+            timestep = (size_t)start_ts;
+            time = (double)start_ts * dt;
+            // Progress header and initial line at t=0 (same as Python's exec_simulation)
+            if (print_mode == 1 && start_ts == 0){
+                (*writer) << "      time| # of vehicles| ave speed| computation time" << endl;
+                print_progress_line(time);
             }
         }
 
-        // Car-following pass (per-link): an independent sweep that computes each running
-        // vehicle's x_next (Vehicle::car_follow_newell) before any movement, matching uxsim.py's
-        // separate carfollow loop. Because no vehicle has moved yet, each leader is read at its
-        // pre-move position, so the result is independent of intra-link order and thread count.
-        // A vehicle is on exactly one link, and its leader is on the same link, so per-link is
-        // exclusive. A separate omp for (barrier before the RUN pass) guarantees every x_next is
-        // computed before the RUN pass starts applying movement.
-        #pragma omp for schedule(static)
-        for (int li = 0; li < nlinks; li++){
-            Link *lk = links[li];
-            Vehicle **queue = lk->vehicles.begin();
-            int n = (int)lk->vehicles.size();
-            for (int i = 0; i < n; i++){
-                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
-                queue[i]->car_follow_newell(this);
+        for (int ts = start_ts; ts < end_ts; ts++){
+            // Link updates (per-link): Link::update_step() touches only its own time-indexed arrays
+            // and capacities, so it is entity-exclusive and independent of thread count.
+            const bool compute_tt = ((size_t)ts % (size_t)instantaneous_TT_timestep_interval == 0);
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nlinks; i++){
+                links[i]->update_step((size_t)ts, compute_tt, dt, dn);
             }
-        }
 
-        // RUN update pass (per-link): a front-to-back sweep over each link's queue that calls Vehicle::update() (RUN branch: apply x_next, log, handle trip end / transfer).
-        // Parallel per-link: each link touches only its own queue, its own vehicles' state and logs, its own curves/traveltime events/arrived buffers, its own per-link stat sums and RNG stream; the result is independent of thread count.
-        // Only Node::generate and Node::transfer push to a link's queue, so during this pass end_trip() only advances the queue's front and the slots from `queue` on keep the queue as it was at the start of the pass.
-        // snap_leader is the pre-pass queue-position leader (lower index = ahead), forwarded so log_data reproduces the id-ordered spacing read.
-        // route_next_link_choice may throw (specified_route); capture and rethrow the smallest-link-id exception after the region.
-        #pragma omp for schedule(static)
-        for (int li = 0; li < nlinks; li++){
-          Link *lk = links[li];
-          try {
-            Vehicle **queue = lk->vehicles.begin();
-            int lanes = lk->number_of_lanes;
-            int n = (int)lk->vehicles.size();
-            for (int i = 0; i < n; i++){
-                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
-                Vehicle *veh = queue[i];
-                Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
-                veh->update(this, snap_leader);
+            // Node generate + signal + capacity (per-node): a node's out_links are its exclusive
+            // property (a link has a single start_node), and generate() uses this node's RNG
+            // stream; signal/capacity touch only this node.
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nnodes; i++){
+                Node *nd = nodes[i];
+                try {
+                    nd->generate();
+                } catch (...) {
+                    #pragma omp critical (aos_exc)
+                    { if (nd->id < gen_exc_id){ gen_exc_id = nd->id; gen_exc = std::current_exception(); } }
+                }
+                nd->signal_update();
+                nd->flow_capacity_update();
             }
-          } catch (...) {
-            #pragma omp critical (aos_exc)
-            { if (lk->id < run_exc_id){ run_exc_id = lk->id; run_exc = std::current_exception(); } }
-          }
-        }
 
-        // WAIT system pass (per-node): vehicles still in a generation_queue (those not
-        // generated this step) get update() -> log_data() (WAIT branch). A queued vehicle's
-        // origin is this node, so its WAIT stat sample (node_stat_count[orig->id]) and per-vehicle
-        // log are exclusive to this node; the pass is thread-count independent. Vehicles departing
-        // this step are logged as HOME below and enter the queue only afterwards, so no
-        // double-logging.
-        // Without logging, update() of a WAIT vehicle only adds 1.0 to a sample count.
-        // The counts hold integers and are only read as a sum, so adding the queue size to this node's count gives the same sum.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nnodes; i++){
-            Node *nd = nodes[i];
-            if (vehicle_log_mode || vehicle_state_overridden){
-                for (auto veh : nd->generation_queue){
+            // Node transfer: serial. Serial id-ordered node processing has a sequential visibility
+            // semantics (a node's acceptance decisions are seen by later nodes through the shared
+            // out-link queues), matching Python; parallelizing it would break bit identity.
+            #pragma omp single
+            {
+                for (auto nd : nodes){
+                    nd->transfer();
+                }
+            }
+
+            // Fused per-link Car-following + RUN update pass:
+            // Both passes are strictly per-link exclusive. Running car_follow_newell over a link's
+            // queue immediately before its RUN update keeps the link's vehicles hot in L1/L2 cache
+            // and removes a full-network barrier while preserving exact two-pass semantics and
+            // bit-identical results. schedule(static) preserves per-thread cache affinity across
+            // timesteps; nowait avoids a barrier before the disjoint WAIT pass.
+            #pragma omp for schedule(static) nowait
+            for (int li = 0; li < nlinks; li++){
+                Link *lk = links[li];
+                int n = (int)lk->vehicles.size();
+                if (n == 0) continue;
+
+                Vehicle **queue = lk->vehicles.begin();
+                const double vmax_dt = lk->vmax * dt;
+                const double gap_offset = lk->delta_per_lane * dn;
+                const double lk_len = lk->length;
+
+                for (int i = 0; i < n; i++){
+                    if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                    queue[i]->car_follow_newell_link(vmax_dt, gap_offset, lk_len);
+                }
+
+                try {
+                    const int lanes = lk->number_of_lanes;
+                    if (!state_overridden){
+                        const double lk_vmax = lk->vmax;
+                        double sum_v = lk->ave_v_sum;
+                        double sum_vr = lk->ave_vratio_sum;
+                        if (log_mode){
+                            for (int i = 0; i < n; i++){
+                                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                                Vehicle *veh = queue[i];
+                                Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
+                                sum_v += veh->v;
+                                sum_vr += veh->v / lk_vmax;
+                                veh->log_append(snap_leader);
+                                veh->update_run_body(this, lk, lk_len, dt);
+                            }
+                        } else {
+                            for (int i = 0; i < n; i++){
+                                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                                Vehicle *veh = queue[i];
+                                sum_v += veh->v;
+                                sum_vr += veh->v / lk_vmax;
+                                veh->update_run_body(this, lk, lk_len, dt);
+                            }
+                        }
+                        lk->ave_v_sum = sum_v;
+                        lk->ave_vratio_sum = sum_vr;
+                        lk->stat_count += (double)n;
+                    } else {
+                        for (int i = 0; i < n; i++){
+                            if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                            Vehicle *veh = queue[i];
+                            Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
+                            veh->update(this, snap_leader);
+                        }
+                    }
+                } catch (...) {
+                    #pragma omp critical (aos_exc)
+                    { if (lk->id < run_exc_id){ run_exc_id = lk->id; run_exc = std::current_exception(); } }
+                }
+            }
+
+            // WAIT system pass (per-node): completely disjoint from the RUN pass above (touches
+            // only waiting vehicles in generation_queue and node_stat_count).
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nnodes; i++){
+                Node *nd = nodes[i];
+                if (!state_overridden){
+                    size_t qsz = nd->generation_queue.size();
+                    if (qsz > 0){
+                        node_stat_count[i] += (double)qsz;
+                        if (log_mode){
+                            for (auto veh : nd->generation_queue){
+                                veh->log_last_ts = ts;
+                                veh->log_wait_count++;
+                                veh->log_size++;
+                            }
+                        }
+                    }
+                } else {
+                    for (auto veh : nd->generation_queue){
+                        veh->update(this);
+                    }
+                }
+            }
+
+            // Exit the parallel region deterministically if any stage threw an exception this step.
+            if (gen_exc || run_exc) break;
+
+            // HOME departure pass (serial) + route search / progress + advance timestep for next iteration.
+            const bool do_route_search = (timestep_for_route_update > 0 && ((size_t)ts % timestep_for_route_update == 0));
+            const bool do_duo = route_choice_update_gradual || do_route_search;
+            const bool do_progress = (print_mode == 1 && show_progress == 1 && show_progress_deltat_timestep > 0 && ts > 0 && ((size_t)ts % show_progress_deltat_timestep == 0));
+
+            #pragma omp single
+            {
+                for (auto veh : departure_buckets[ts]){
                     veh->update(this);
                 }
-            } else {
-                node_stat_count[i] += (double)nd->generation_queue.size();
+                if (do_route_search){
+                    update_adj_time_matrix();
+                    rsa_infty = 0.0;
+                    route_search_all_prepare(adj_mat_time, rsa_infty, true);
+                } else if (do_duo){
+                    duo_prepare_cache();
+                    duo_need_transpose = !duo_route_next_T_valid;
+                } else {
+                    if (do_progress) print_progress_line(time);
+                    if (ts + 1 < end_ts){
+                        timestep = (size_t)(ts + 1);
+                        time = (double)(ts + 1) * dt;
+                    }
+                }
+            }
+
+            if (do_route_search){
+                route_search_all_parallel_work(nnodes, rsa_infty);
+                #pragma omp single
+                {
+                    route_dist_record[ts] = std::move(rsa_dist);
+                    route_next.swap(rsa_next);
+                    duo_route_next_T_valid = false;
+                    duo_prepare_cache();
+                    duo_need_transpose = true;
+                }
+            }
+
+            if (do_duo){
+                if (duo_need_transpose){
+                    duo_build_transpose_parallel_work();
+                }
+                double w_duo = route_choice_update_gradual ? (duo_update_weight * (dt / duo_update_time)) : duo_update_weight;
+                duo_update_preference_parallel_work(w_duo);
+                #pragma omp single
+                {
+                    duo_route_next_T_valid = true;
+                    if (do_progress) print_progress_line(time);
+                    if (ts + 1 < end_ts){
+                        timestep = (size_t)(ts + 1);
+                        time = (double)(ts + 1) * dt;
+                    }
+                }
             }
         }
-        } // end omp parallel region
-        // Rethrow the deterministic (smallest-id) captured exception, if any.
-        if (gen_exc) std::rethrow_exception(gen_exc);
-        if (run_exc) std::rethrow_exception(run_exc);
+    } // end omp parallel region
 
-        // HOME departure pass (serial): vehicles whose departure timestep is now get update()
-        // -> log_data() (HOME entry) and the HOME branch transitions them to WAIT and appends
-        // them to their origin generation_queue (id ascending, since `vehicles` is in id order).
-        // Run after the WAIT pass so a vehicle departing this step is not logged twice.
-        for (auto veh : departure_buckets[timestep]){
-            veh->update(this);
-        }
+    // Rethrow the deterministic (smallest-id) captured exception, if any.
+    if (gen_exc) std::rethrow_exception(gen_exc);
+    if (run_exc) std::rethrow_exception(run_exc);
 
-        // route choice update
-        if (route_choice_update_gradual){
-            // Gradual mode: route_search at DELTAT_ROUTE intervals, DUO_update every step
-            if (timestep_for_route_update > 0 && timestep % timestep_for_route_update == 0){
-                update_adj_time_matrix();
-                route_search_all(adj_mat_time, 0.0);
-                route_dist_record[timestep] = std::move(rsa_dist);
-                route_next.swap(rsa_next);
-            }
-            // DUO update every step with scaled weight
-            route_choice_duo_gradual();
-        } else {
-            // Normal mode: both route_search and DUO_update at DELTAT_ROUTE intervals
-            if (timestep_for_route_update > 0 && timestep % timestep_for_route_update == 0){
-                update_adj_time_matrix();
-                route_search_all(adj_mat_time, 0.0);
-                route_dist_record[timestep] = std::move(rsa_dist);
-                route_next.swap(rsa_next);
-                route_choice_duo();
-            }
-        }
-
-        // Print progress at show_progress_deltat intervals (same as Python's exec_simulation)
-        if (print_mode == 1 && show_progress == 1 && show_progress_deltat_timestep > 0 && timestep > 0 && timestep % show_progress_deltat_timestep == 0){
-            print_progress_line(time);
-        }
-    }
+    timestep = (size_t)end_ts;
 
     // Final progress line when the simulation reaches its end (same as Python's exec_simulation)
     if (print_mode == 1 && show_progress == 1 && timestep >= total_timesteps){
@@ -1976,18 +2286,15 @@ std::vector<std::pair<std::string, int>> World::get_all_vehicle_states() const {
  */
 std::vector<World::EnterLogEntry> World::build_enter_log_data() const {
     std::vector<EnterLogEntry> result;
+    size_t total_enter = 0;
+    for (const Vehicle *v : vehicles) total_enter += v->log_link_transitions.size();
+    result.reserve(total_enter);
 
     for (size_t vi = 0; vi < vehicles.size(); vi++) {
         const Vehicle *v = vehicles[vi];
-        // Scan log_link for link transitions (same logic as build_full_log's log_t_link)
-        int prev_link_id = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_link_id) {
-                double t = v->log_t_at(i);
-                result.push_back({lid, t, static_cast<int>(vi)});
-                prev_link_id = lid;
-            }
+        if (v->log_link_transitions.empty()) continue;
+        for (const auto &tr : v->log_link_transitions) {
+            result.push_back({tr.second, v->log_t_at(static_cast<size_t>(tr.first)), static_cast<int>(vi)});
         }
     }
 
@@ -2002,11 +2309,13 @@ std::vector<World::EnterLogEntry> World::build_enter_log_data() const {
 World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
     CompactFlatLogs fl;
     size_t nv = vehicles.size();
-    fl.offsets.resize(nv + 1);
-    fl.ltl_offsets.resize(nv + 1);
-    fl.n_missing.resize(nv);
+    fl.n_vehicles = nv;
+    fl.offsets.reset(new int64_t[nv + 1]);
+    fl.ltl_offsets.reset(new int64_t[nv + 1]);
+    fl.n_missing.reset(new int[nv]);
 
-    // First pass: compute total sizes
+    // First pass: compute offsets and n_missing in O(nv) using incremental log_link_transitions (no log scan).
+    int nth = resolve_num_threads();
     size_t total_log = 0;
     size_t total_ltl = 0;
     for (size_t vi = 0; vi < nv; vi++) {
@@ -2016,75 +2325,133 @@ World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
             n_missing = static_cast<int>(v->log_t_at(0) / delta_t);
         }
         fl.n_missing[vi] = n_missing;
-        fl.offsets[vi] = total_log;
+        fl.offsets[vi] = static_cast<int64_t>(total_log);
         total_log += v->log_size;
-
-        // log_t_link count
-        size_t ltl_count = 1;  // home entry
-        int prev_lid = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_lid) {
-                ltl_count++;
-                prev_lid = lid;
-            }
-        }
-        if (v->state == vsEND) ltl_count++;
-        fl.ltl_offsets[vi] = total_ltl;
+        fl.ltl_offsets[vi] = static_cast<int64_t>(total_ltl);
+        size_t ltl_count = 1 + v->log_link_transitions.size() + (v->state == vsEND ? 1 : 0);
         total_ltl += ltl_count;
     }
-    fl.offsets[nv] = total_log;
-    fl.ltl_offsets[nv] = total_ltl;
+    fl.offsets[nv] = static_cast<int64_t>(total_log);
+    fl.ltl_offsets[nv] = static_cast<int64_t>(total_ltl);
+    fl.total_log = total_log;
+    fl.total_ltl = total_ltl;
 
-    // Allocate
-    fl.log_t.resize(total_log);
-    fl.log_x.resize(total_log);
-    fl.log_v.resize(total_log);
-    fl.log_state.resize(total_log);
-    fl.log_s.resize(total_log);
-    fl.log_lane.resize(total_log);
-    fl.log_link.resize(total_log);
-    fl.ltl_t.resize(total_ltl);
-    fl.ltl_id.resize(total_ltl);
+    // Allocate without upfront zero-fill (second pass writes every element in parallel)
+    fl.log_t.reset(new double[total_log]);
+    fl.log_x.reset(new double[total_log]);
+    fl.log_v.reset(new double[total_log]);
+    fl.log_state.reset(new int[total_log]);
+    fl.log_s.reset(new double[total_log]);
+    fl.log_lane.reset(new int[total_log]);
+    fl.log_link.reset(new int[total_log]);
+    fl.ltl_t.reset(new double[total_ltl]);
+    fl.ltl_id.reset(new int[total_ltl]);
 
-    // Second pass: fill arrays (no home prepend)
+    double *out_t = fl.log_t.get();
+    double *out_x = fl.log_x.get();
+    double *out_v = fl.log_v.get();
+    int *out_state = fl.log_state.get();
+    double *out_s = fl.log_s.get();
+    int *out_lane = fl.log_lane.get();
+    int *out_link = fl.log_link.get();
+    double *out_ltl_t = fl.ltl_t.get();
+    int *out_ltl_id = fl.ltl_id.get();
+
+    // Second pass: fill arrays in parallel per vehicle (disjoint output slices)
+    #pragma omp parallel for schedule(guided) num_threads(nth)
     for (size_t vi = 0; vi < nv; vi++) {
         const Vehicle *v = vehicles[vi];
-        size_t base = fl.offsets[vi];
+        size_t base = static_cast<size_t>(fl.offsets[vi]);
+        size_t n_log = v->log_size;
+        size_t n_run = v->log_run.size();
+        size_t run_begin = (v->log_run_start >= 0 && n_run > 0) ? static_cast<size_t>(v->log_run_start) : n_log;
+        if (run_begin > n_log) run_begin = n_log;
+        size_t run_end = std::min(run_begin + n_run, n_log);
+        size_t tail = n_log - static_cast<size_t>(v->log_end_count);
+        long long first_ts = static_cast<long long>(v->log_first_ts);
+        double dt = delta_t;
 
-        for (size_t i = 0; i < v->log_size; i++) {
+        // Prefix (HOME + WAIT)
+        for (size_t i = 0; i < run_begin; i++) {
             size_t idx = base + i;
-            fl.log_t[idx] = v->log_t_at(i);
-            int st = v->log_state_at(i);
-            fl.log_state[idx] = st;
-            bool is_run = (st == vsRUN);
-            fl.log_x[idx] = is_run ? v->log_x[i] : -1;
-            fl.log_v[idx] = is_run ? v->log_v[i] : -1;
-            fl.log_s[idx] = v->log_s[i];
-            fl.log_lane[idx] = v->log_lane[i];
-            fl.log_link[idx] = v->log_link[i];
+            out_t[idx] = v->log_t_at(i);
+            out_state[idx] = v->log_state_at(i);
+            out_x[idx] = -1.0;
+            out_v[idx] = -1.0;
+            out_s[idx] = -1.0;
+            out_lane[idx] = -1;
+            out_link[idx] = -1;
         }
 
-        // log_t_link
-        size_t ltl_base = fl.ltl_offsets[vi];
-        size_t ltl_idx = 0;
-        fl.ltl_t[ltl_base] = v->departure_time;
-        fl.ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
-        ltl_idx++;
-
-        int prev_lid = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_lid) {
-                fl.ltl_t[ltl_base + ltl_idx] = v->log_t_at(i);
-                fl.ltl_id[ltl_base + ltl_idx] = lid;
-                ltl_idx++;
-                prev_lid = lid;
+        // RUN segment
+        if (run_end > run_begin) {
+            const auto &chunks = v->log_run.get_chunks();
+            size_t run_count = run_end - run_begin;
+            bool fast_run = (run_begin == static_cast<size_t>(1 + v->log_wait_count) && run_end <= tail);
+            size_t r_idx = 0;
+            for (size_t ci = 0; ci < chunks.size() && r_idx < run_count; ci++) {
+                const VehicleLogEntry *chunk = chunks[ci];
+                size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, run_count - r_idx);
+                if (fast_run) {
+                    size_t pos = base + run_begin + r_idx;
+                    long long ts0 = first_ts + static_cast<long long>(run_begin + r_idx);
+                    for (size_t j = 0; j < chunk_len; j++) {
+                        out_t[pos + j] = static_cast<double>(ts0 + static_cast<long long>(j)) * dt;
+                    }
+                    std::fill_n(out_state + pos, chunk_len, static_cast<int>(vsRUN));
+                    for (size_t j = 0; j < chunk_len; j++) out_x[pos + j] = chunk[j].x;
+                    for (size_t j = 0; j < chunk_len; j++) out_v[pos + j] = chunk[j].v;
+                    for (size_t j = 0; j < chunk_len; j++) out_s[pos + j] = chunk[j].s;
+                    for (size_t j = 0; j < chunk_len; j++) out_lane[pos + j] = chunk[j].lane;
+                    for (size_t j = 0; j < chunk_len; j++) out_link[pos + j] = chunk[j].link;
+                    r_idx += chunk_len;
+                } else {
+                    for (size_t j = 0; j < chunk_len; j++, r_idx++) {
+                        size_t i = run_begin + r_idx;
+                        size_t idx = base + i;
+                        double t_val = v->log_t_at(i);
+                        int st = v->log_state_at(i);
+                        bool is_run = (st == vsRUN);
+                        const VehicleLogEntry &e = chunk[j];
+                        out_t[idx] = t_val;
+                        out_state[idx] = st;
+                        out_x[idx] = is_run ? e.x : -1.0;
+                        out_v[idx] = is_run ? e.v : -1.0;
+                        out_s[idx] = e.s;
+                        out_lane[idx] = e.lane;
+                        out_link[idx] = e.link;
+                    }
+                }
             }
         }
+
+        // Suffix (END / ABORT)
+        for (size_t i = run_end; i < n_log; i++) {
+            size_t idx = base + i;
+            out_t[idx] = v->log_t_at(i);
+            out_state[idx] = v->log_state_at(i);
+            out_x[idx] = -1.0;
+            out_v[idx] = -1.0;
+            out_s[idx] = -1.0;
+            out_lane[idx] = -1;
+            out_link[idx] = -1;
+        }
+
+        // log_t_link directly from incremental link-entry transitions (no log scan)
+        size_t ltl_base = static_cast<size_t>(fl.ltl_offsets[vi]);
+        size_t ltl_idx = 0;
+        out_ltl_t[ltl_base] = v->departure_time;
+        out_ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
+        ltl_idx++;
+
+        for (const auto &tr : v->log_link_transitions) {
+            out_ltl_t[ltl_base + ltl_idx] = v->log_t_at(static_cast<size_t>(tr.first));
+            out_ltl_id[ltl_base + ltl_idx] = tr.second;
+            ltl_idx++;
+        }
         if (v->state == vsEND) {
-            fl.ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
-            fl.ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
+            out_ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
+            out_ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
             ltl_idx++;
         }
     }

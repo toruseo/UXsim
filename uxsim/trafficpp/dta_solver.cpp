@@ -31,19 +31,13 @@ TraveledRouteInfo dta_get_traveled_route(const Vehicle *veh) {
     TraveledRouteInfo info;
     info.arrival_time = -1.0;
 
-    // Reserve to the number of distinct links traveled (avoids push_back reallocs).
-    if (veh->_traveled_link_count > 0){
-        info.link_ids.reserve(veh->_traveled_link_count);
-        info.entry_times.reserve(veh->_traveled_link_count);
-    }
-
-    int prev_lid = -999;
-    for (size_t i = 0; i < veh->log_size; i++){
-        int lid = veh->log_link[i];
-        if (lid >= 0 && lid != prev_lid){
-            info.link_ids.push_back(lid);
-            info.entry_times.push_back(veh->log_t_at(i));
-            prev_lid = lid;
+    size_t n_tr = veh->log_link_transitions.size();
+    if (n_tr > 0){
+        info.link_ids.reserve(n_tr);
+        info.entry_times.reserve(n_tr);
+        for (const auto &tr : veh->log_link_transitions){
+            info.link_ids.push_back(tr.second);
+            info.entry_times.push_back(veh->log_t_at(static_cast<size_t>(tr.first)));
         }
     }
 
@@ -127,6 +121,59 @@ void dta_batch_enforce_routes(World *w, const std::vector<std::vector<int>> &rou
 // DUE route swap
 // -----------------------------------------------------------------------
 
+// Internal helper assuming ln->ensure_traveltime_real() has already been called.
+static inline double dta_get_actual_travel_time_materialized(const Link *ln, double t, double dt) {
+    int n = (int)ln->traveltime_real.size();
+    if (n == 0) return ln->length / ln->vmax;
+    int idx = (int)(t / dt);
+    if (idx < 0) idx = 0;
+    if (idx >= n) idx = n - 1;
+    return ln->traveltime_real[idx];
+}
+
+static inline double dta_compute_route_cost_due_fast(const World *w, const std::vector<int> &route_link_ids,
+                                                     double departure_time, double dt) {
+    double tt_total = 0.0;
+    double toll_total = 0.0;
+    double t = departure_time;
+    for (int lid : route_link_ids){
+        const Link *ln = w->links[lid];
+        double ltt = dta_get_actual_travel_time_materialized(ln, t, dt);
+        toll_total += dta_get_toll(ln, t);
+        tt_total += ltt;
+        t += ltt;
+    }
+    return tt_total + toll_total;
+}
+
+static inline double dta_compute_route_cost_dso_cached(World *w, const std::vector<int> &route_link_ids,
+                                                       double departure_time, double dt,
+                                                       std::vector<std::vector<double>> &ext_cache) {
+    double tt_total = 0.0;
+    double ext_total = 0.0;
+    double t = departure_time;
+    for (int lid : route_link_ids){
+        Link *ln = w->links[lid];
+        double ltt = dta_get_actual_travel_time_materialized(ln, t, dt);
+        int ts = (int)(t / dt);
+        auto &cache = ext_cache[lid];
+        double ext;
+        if (ts >= 0 && ts < (int)cache.size()){
+            ext = cache[ts];
+            if (std::isnan(ext)){
+                ext = ln->estimate_congestion_externality(ts);
+                cache[ts] = ext;
+            }
+        } else {
+            ext = ln->estimate_congestion_externality(ts);
+        }
+        ext_total += ext;
+        tt_total += ltt;
+        t += ltt;
+    }
+    return tt_total + ext_total;
+}
+
 RouteSwapResult dta_route_swap_due(
     World *w,
     const ODRouteSetStore &od_route_sets_store,
@@ -134,6 +181,8 @@ RouteSwapResult dta_route_swap_due(
     bool has_external_route_sets,
     unsigned int rng_seed)
 {
+    for (Link *ln : w->links) ln->ensure_traveltime_real();
+    const double dt = w->delta_t;
     const auto &od_route_sets = od_route_sets_store.sets;
     size_t nv = w->vehicles.size();
     RouteSwapResult result;
@@ -202,7 +251,7 @@ RouteSwapResult dta_route_swap_due(
             double t = departure_t;
             for (size_t j = 0; j < traveled.link_ids.size(); j++){
                 Link *ln = w->links[traveled.link_ids[j]];
-                double ltt = dta_get_actual_travel_time(ln, t);
+                double ltt = dta_get_actual_travel_time_materialized(ln, t, dt);
                 // Toll at actual entry time for current route
                 double toll_t = (j < traveled.entry_times.size()) ? traveled.entry_times[j] : t;
                 cost_current += dta_get_toll(ln, toll_t);
@@ -217,7 +266,7 @@ RouteSwapResult dta_route_swap_due(
         double potential_n_swap_delta = 0.0;
 
         for (size_t ri = 0; ri < route_set.size(); ri++){
-            double cost_alt = dta_compute_route_cost_due(w, route_set[ri], departure_t);
+            double cost_alt = dta_compute_route_cost_due_fast(w, route_set[ri], departure_t, dt);
             if (cost_alt < cost_current){
                 if (!flag_route_changed || cost_alt < cost_current){
                     t_gap = cost_current - cost_alt;
@@ -257,6 +306,13 @@ RouteSwapResult dta_route_swap_dso(
     bool has_external_route_sets,
     unsigned int rng_seed)
 {
+    const double dt = w->delta_t;
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    std::vector<std::vector<double>> ext_cache(w->links.size());
+    for (size_t li = 0; li < w->links.size(); li++){
+        w->links[li]->ensure_traveltime_real();
+        ext_cache[li].assign(w->links[li]->traveltime_real.size(), nan_val);
+    }
     const auto &od_route_sets = od_route_sets_store.sets;
     size_t nv = w->vehicles.size();
     RouteSwapResult result;
@@ -336,7 +392,7 @@ RouteSwapResult dta_route_swap_dso(
 
         // Compute current route cost (DSO: travel_time + congestion externality)
         double departure_t = traveled.entry_times.empty() ? veh->departure_time : traveled.entry_times[0];
-        double cost_current = dta_compute_route_cost_dso(w, traveled.link_ids, departure_t);
+        double cost_current = dta_compute_route_cost_dso_cached(w, traveled.link_ids, departure_t, dt, ext_cache);
 
         bool flag_route_changed = false;
         int route_changed_idx = -1;
@@ -344,7 +400,7 @@ RouteSwapResult dta_route_swap_dso(
         double potential_n_swap_delta = 0.0;
 
         for (size_t ri = 0; ri < route_set.size(); ri++){
-            double cost_alt = dta_compute_route_cost_dso(w, route_set[ri], departure_t);
+            double cost_alt = dta_compute_route_cost_dso_cached(w, route_set[ri], departure_t, dt, ext_cache);
             if (cost_alt < cost_current){
                 if (!flag_route_changed || cost_alt < cost_current){
                     t_gap = cost_current - cost_alt;
