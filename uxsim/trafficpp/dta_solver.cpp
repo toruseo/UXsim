@@ -31,29 +31,13 @@ TraveledRouteInfo dta_get_traveled_route(const Vehicle *veh) {
     TraveledRouteInfo info;
     info.arrival_time = -1.0;
 
-    // Reserve to the number of distinct links traveled (avoids push_back reallocs).
-    if (veh->_traveled_link_count > 0){
-        info.link_ids.reserve(veh->_traveled_link_count);
-        info.entry_times.reserve(veh->_traveled_link_count);
-    }
-
-    size_t n_run = veh->log_run.size();
-    if (n_run > 0 && veh->log_run_start >= 0){
-        size_t run_begin = static_cast<size_t>(veh->log_run_start);
-        const auto &chunks = veh->log_run.get_chunks();
-        int prev_lid = -999;
-        size_t r_idx = 0;
-        for (size_t ci = 0; ci < chunks.size(); ci++){
-            const VehicleLogEntry *chunk = chunks[ci];
-            size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, n_run - r_idx);
-            for (size_t j = 0; j < chunk_len; j++, r_idx++){
-                int lid = chunk[j].link;
-                if (lid >= 0 && lid != prev_lid){
-                    info.link_ids.push_back(lid);
-                    info.entry_times.push_back(veh->log_t_at(run_begin + r_idx));
-                    prev_lid = lid;
-                }
-            }
+    size_t n_tr = veh->log_link_transitions.size();
+    if (n_tr > 0){
+        info.link_ids.reserve(n_tr);
+        info.entry_times.reserve(n_tr);
+        for (const auto &tr : veh->log_link_transitions){
+            info.link_ids.push_back(tr.second);
+            info.entry_times.push_back(veh->log_t_at(static_cast<size_t>(tr.first)));
         }
     }
 

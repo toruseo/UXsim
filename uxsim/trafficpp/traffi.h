@@ -359,8 +359,10 @@ struct alignas(64) Vehicle {
     int log_wait_count;
     int log_end_count;   // single END/ABORT entry at tail, recorded by end_trip()
     int log_run_start;   // log index of the first RUN entry (-1 if no RUN entry recorded yet)
-    int log_ltl_count;   // number of link transitions recorded in RUN log entries
     int log_last_link_id; // last link id seen by log_append (initialized to -999)
+    // Link-entry transitions recorded at log_append time as (log_index, link_id) pairs.
+    // Eliminates full log scans in build_enter_log_data, flat ltl export, and dta_get_traveled_route.
+    vector<pair<int, int>> log_link_transitions;
 
     Vehicle(
         World *w,
