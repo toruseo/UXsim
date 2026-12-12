@@ -234,6 +234,58 @@ struct Link {
 // MARK: class Vehicle
 // -----------------------------------------------------------------------
 
+struct VehicleLogEntry {
+    double x;
+    double v;
+    double s;
+    int link;
+    int lane;
+};
+
+// Chunked append-only storage for RUN-state vehicle log entries.
+// Allocates 8 KB chunks (256 x 32 B) on demand so vehicles pay no upfront reserve and never reallocate/copy.
+class VehicleLogBuffer {
+public:
+    static constexpr size_t CHUNK_SHIFT = 8;
+    static constexpr size_t CHUNK_SIZE = 1u << CHUNK_SHIFT; // 256 entries = 8192 B
+    static constexpr size_t CHUNK_MASK = CHUNK_SIZE - 1;
+
+    VehicleLogBuffer() = default;
+    ~VehicleLogBuffer() {
+        for (auto *c : chunks) delete[] c;
+    }
+    VehicleLogBuffer(const VehicleLogBuffer &) = delete;
+    VehicleLogBuffer &operator=(const VehicleLogBuffer &) = delete;
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+
+    inline void push_back(const VehicleLogEntry &e) {
+        if (cur == cur_end) grow();
+        *cur++ = e;
+        count++;
+    }
+
+    inline const VehicleLogEntry &operator[](size_t i) const {
+        return chunks[i >> CHUNK_SHIFT][i & CHUNK_MASK];
+    }
+
+    const vector<VehicleLogEntry *> &get_chunks() const { return chunks; }
+
+private:
+    VehicleLogEntry *cur = nullptr;
+    VehicleLogEntry *cur_end = nullptr;
+    size_t count = 0;
+    vector<VehicleLogEntry *> chunks;
+
+    void grow() {
+        auto *chunk = new VehicleLogEntry[CHUNK_SIZE];
+        chunks.push_back(chunk);
+        cur = chunk;
+        cur_end = chunk + CHUNK_SIZE;
+    }
+};
+
 struct alignas(64) Vehicle {
     // The alignment keeps this block on one cache line, touched for every vehicle on a link in every timestep.
     Link *link;
@@ -284,20 +336,19 @@ struct alignas(64) Vehicle {
     vector<bool> _traveled_nodes;       // _traveled_nodes[node_id] = true if visited
     int _traveled_link_count;           // number of distinct links traveled (for specified_route)
 
-    // Logging (pre-allocated, indexed by log_size)
-    vector<int> log_link;
-    vector<double> log_x;
-    vector<double> log_v;
-    vector<int> log_lane;
-    vector<double> log_s;  // spacing to leader on the same link (-1 if none)
-    size_t log_size;  // current number of log entries (used instead of push_back)
+    // Logging: only RUN entries are stored in log_run (HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters below).
+    VehicleLogBuffer log_run;
+    size_t log_size;  // total number of log entries (HOME + WAIT + RUN + END/ABORT)
 
-    // log_t / log_state are fully reconstructible from these scalars.
+    // log_t / log_state (and non-RUN -1 entries) are fully reconstructible from these scalars.
     // The log structure is always HOME x1, WAIT x log_wait_count, RUN x r, [END|ABORT] x log_end_count, with one entry per timestep after departure; the only exception is trip end (the update() path records the END entry in the same timestep as the immediately preceding RUN entry, so log_last_ts may duplicate the previous timestep).
     int log_first_ts;
     int log_last_ts;
     int log_wait_count;
     int log_end_count;   // single END/ABORT entry at tail, recorded by end_trip()
+    int log_run_start;   // log index of the first RUN entry (-1 if no RUN entry recorded yet)
+    int log_ltl_count;   // number of link transitions recorded in RUN log entries
+    int log_last_link_id; // last link id seen by log_append (initialized to -999)
 
     Vehicle(
         World *w,
@@ -527,19 +578,23 @@ struct World {
 
     // Compact flat SoA log for all vehicles. No home prepend — only actual log entries.
     // n_missing[i] = number of home timesteps before vehicle i's first log entry.
+    // Backing buffers are default-initialized unique_ptr<T[]> (no upfront zero-fill) and moved directly to numpy.
     struct CompactFlatLogs {
-        std::vector<double> log_t;
-        std::vector<double> log_x;
-        std::vector<double> log_v;
-        std::vector<int>    log_state;
-        std::vector<double> log_s;
-        std::vector<int>    log_lane;
-        std::vector<int>    log_link;
-        std::vector<size_t> offsets;      // size = vehicles.size() + 1
-        std::vector<int>    n_missing;    // size = vehicles.size()
-        std::vector<double> ltl_t;
-        std::vector<int>    ltl_id;
-        std::vector<size_t> ltl_offsets;  // size = vehicles.size() + 1
+        size_t total_log = 0;
+        size_t total_ltl = 0;
+        size_t n_vehicles = 0;
+        std::unique_ptr<double[]>  log_t;
+        std::unique_ptr<double[]>  log_x;
+        std::unique_ptr<double[]>  log_v;
+        std::unique_ptr<int[]>     log_state;
+        std::unique_ptr<double[]>  log_s;
+        std::unique_ptr<int[]>     log_lane;
+        std::unique_ptr<int[]>     log_link;
+        std::unique_ptr<int64_t[]> offsets;      // size = n_vehicles + 1
+        std::unique_ptr<int[]>     n_missing;    // size = n_vehicles
+        std::unique_ptr<double[]>  ltl_t;
+        std::unique_ptr<int[]>     ltl_id;
+        std::unique_ptr<int64_t[]> ltl_offsets;  // size = n_vehicles + 1
     };
     CompactFlatLogs build_all_vehicle_logs_flat_compact() const;
 

@@ -32,6 +32,16 @@ nb::ndarray<nb::numpy, T, nb::ndim<1>> make_numpy_copy(const T* data, size_t n) 
 }
 
 // ----------------------------------------------------------------------
+// Helper: take ownership of a unique_ptr<T[]> into a numpy array (zero-copy)
+// ----------------------------------------------------------------------
+template<typename T>
+nb::ndarray<nb::numpy, T, nb::ndim<1>> make_numpy_own(std::unique_ptr<T[]>&& ptr, size_t n) {
+    T* raw = ptr.release();
+    nb::capsule owner(raw, [](void* p) noexcept { delete[] static_cast<T*>(p); });
+    return nb::ndarray<nb::numpy, T, nb::ndim<1>>(raw, {n}, owner);
+}
+
+// ----------------------------------------------------------------------
 // Helper: move a vector into a numpy array (zero-copy, vector owns data)
 // ----------------------------------------------------------------------
 template<typename T>
@@ -588,30 +598,18 @@ NB_MODULE(uxsim_cpp, m) {
                  // Compact flat SoA: no home prepend. Only actual log entries.
                  auto fl = w.build_all_vehicle_logs_flat_compact();
                  nb::dict d;
-                 d["log_t"] = make_numpy_move(std::move(fl.log_t));
-                 d["log_x"] = make_numpy_move(std::move(fl.log_x));
-                 d["log_v"] = make_numpy_move(std::move(fl.log_v));
-                 d["log_state"] = make_numpy_move(std::move(fl.log_state));
-                 d["log_s"] = make_numpy_move(std::move(fl.log_s));
-                 d["log_lane"] = make_numpy_move(std::move(fl.log_lane));
-                 d["log_link"] = make_numpy_move(std::move(fl.log_link));
-                 {
-                     size_t n = fl.offsets.size();
-                     auto *buf = new std::vector<int64_t>(n);
-                     for (size_t i = 0; i < n; i++) (*buf)[i] = static_cast<int64_t>(fl.offsets[i]);
-                     nb::capsule owner(buf, [](void* p) noexcept { delete static_cast<std::vector<int64_t>*>(p); });
-                     d["offsets"] = nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>(buf->data(), {n}, owner);
-                 }
-                 d["n_missing"] = make_numpy_move(std::move(fl.n_missing));
-                 d["ltl_t"] = make_numpy_move(std::move(fl.ltl_t));
-                 d["ltl_id"] = make_numpy_move(std::move(fl.ltl_id));
-                 {
-                     size_t n = fl.ltl_offsets.size();
-                     auto *buf = new std::vector<int64_t>(n);
-                     for (size_t i = 0; i < n; i++) (*buf)[i] = static_cast<int64_t>(fl.ltl_offsets[i]);
-                     nb::capsule owner(buf, [](void* p) noexcept { delete static_cast<std::vector<int64_t>*>(p); });
-                     d["ltl_offsets"] = nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>(buf->data(), {n}, owner);
-                 }
+                 d["log_t"] = make_numpy_own(std::move(fl.log_t), fl.total_log);
+                 d["log_x"] = make_numpy_own(std::move(fl.log_x), fl.total_log);
+                 d["log_v"] = make_numpy_own(std::move(fl.log_v), fl.total_log);
+                 d["log_state"] = make_numpy_own(std::move(fl.log_state), fl.total_log);
+                 d["log_s"] = make_numpy_own(std::move(fl.log_s), fl.total_log);
+                 d["log_lane"] = make_numpy_own(std::move(fl.log_lane), fl.total_log);
+                 d["log_link"] = make_numpy_own(std::move(fl.log_link), fl.total_log);
+                 d["offsets"] = make_numpy_own(std::move(fl.offsets), fl.n_vehicles + 1);
+                 d["n_missing"] = make_numpy_own(std::move(fl.n_missing), fl.n_vehicles);
+                 d["ltl_t"] = make_numpy_own(std::move(fl.ltl_t), fl.total_ltl);
+                 d["ltl_id"] = make_numpy_own(std::move(fl.ltl_id), fl.total_ltl);
+                 d["ltl_offsets"] = make_numpy_own(std::move(fl.ltl_offsets), fl.n_vehicles + 1);
                  return d;
              },
              "Build compact flat SoA logs (no home prepend). Includes n_missing array.")
@@ -900,13 +898,37 @@ NB_MODULE(uxsim_cpp, m) {
                  for (size_t i = 0; i < v.log_size; i++) out.push_back(v.log_state_at(i));
                  return out; })
         .def_prop_ro("log_link", [](const Vehicle &v) {
-                 return std::vector<int>(v.log_link.begin(), v.log_link.begin() + v.log_size); })
+                 std::vector<int> out(v.log_size, -1);
+                 if (v.log_run_start >= 0) {
+                     size_t start = static_cast<size_t>(v.log_run_start);
+                     size_t n = std::min(v.log_run.size(), v.log_size > start ? v.log_size - start : 0);
+                     for (size_t i = 0; i < n; i++) out[start + i] = v.log_run[i].link;
+                 }
+                 return out; })
         .def_prop_ro("log_x", [](const Vehicle &v) {
-                 return std::vector<double>(v.log_x.begin(), v.log_x.begin() + v.log_size); })
+                 std::vector<double> out(v.log_size, -1.0);
+                 if (v.log_run_start >= 0) {
+                     size_t start = static_cast<size_t>(v.log_run_start);
+                     size_t n = std::min(v.log_run.size(), v.log_size > start ? v.log_size - start : 0);
+                     for (size_t i = 0; i < n; i++) out[start + i] = v.log_run[i].x;
+                 }
+                 return out; })
         .def_prop_ro("log_v", [](const Vehicle &v) {
-                 return std::vector<double>(v.log_v.begin(), v.log_v.begin() + v.log_size); })
+                 std::vector<double> out(v.log_size, -1.0);
+                 if (v.log_run_start >= 0) {
+                     size_t start = static_cast<size_t>(v.log_run_start);
+                     size_t n = std::min(v.log_run.size(), v.log_size > start ? v.log_size - start : 0);
+                     for (size_t i = 0; i < n; i++) out[start + i] = v.log_run[i].v;
+                 }
+                 return out; })
         .def_prop_ro("log_lane", [](const Vehicle &v) {
-                 return std::vector<int>(v.log_lane.begin(), v.log_lane.begin() + v.log_size); })
+                 std::vector<int> out(v.log_size, -1);
+                 if (v.log_run_start >= 0) {
+                     size_t start = static_cast<size_t>(v.log_run_start);
+                     size_t n = std::min(v.log_run.size(), v.log_size > start ? v.log_size - start : 0);
+                     for (size_t i = 0; i < n; i++) out[start + i] = v.log_run[i].lane;
+                 }
+                 return out; })
         .def_ro("log_size", &Vehicle::log_size)
         .def_ro("arrival_time", &Vehicle::arrival_time)
         .def_ro("travel_time", &Vehicle::travel_time)

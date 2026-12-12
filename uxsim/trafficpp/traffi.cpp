@@ -765,15 +765,9 @@ Vehicle::Vehicle(
     log_last_ts = -1;
     log_wait_count = 0;
     log_end_count = 0;
-    if (w->vehicle_log_mode) {
-        // Reserve log arrays: total_timesteps + margin for extra log_data calls
-        size_t log_cap = w->total_timesteps + 10;
-        log_link.reserve(log_cap);
-        log_x.reserve(log_cap);
-        log_v.reserve(log_cap);
-        log_lane.reserve(log_cap);
-        log_s.reserve(log_cap);
-    }
+    log_run_start = -1;
+    log_ltl_count = 0;
+    log_last_link_id = -999;
 
     w->vehicles.push_back(this);
     w->vehicle_id++;
@@ -1050,15 +1044,13 @@ void Vehicle::record_travel_time(Link *link, double t){
 
 /**
  * @brief Append one entry to the vehicle log.
- * Uses reserve'd arrays — push_back is O(1) with no reallocation.
- * log_size tracks actual count (vector::size() is equivalent but log_size avoids any ambiguity if resize was used elsewhere).
+ * Only RUN entries are stored in the chunked log_run buffer; HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters.
  */
 void Vehicle::log_append(Vehicle *snap_leader){
     if (log_size == 0) log_first_ts = (int)w->timestep;
     log_last_ts = (int)w->timestep;
-    if (state == vsWAIT) log_wait_count++;
-    if (state == vsEND || state == vsABORT) log_end_count++;
     if (state == vsRUN){
+        if (log_run_start < 0) log_run_start = (int)log_size;
         // Leader spacing reproduces the original id-ordered read even though the RUN pass is
         // per-link front-to-back. snap_leader is the pre-pass queue-position leader: a lower-id
         // leader was updated before self, so self saw its post-move x (or, if it end_trip()'d,
@@ -1074,17 +1066,16 @@ void Vehicle::log_append(Vehicle *snap_leader){
                 spacing = snap_leader->x_old - x;
             }
         }
-        log_link.push_back(link ? link->id : -1);
-        log_x.push_back(x);
-        log_v.push_back(v);
-        log_lane.push_back(lane);
-        log_s.push_back(spacing);
-    } else {
-        log_link.push_back(-1);
-        log_x.push_back(-1);
-        log_v.push_back(-1);
-        log_lane.push_back(-1);
-        log_s.push_back(-1.0);
+        int lid = link ? link->id : -1;
+        if (lid >= 0 && lid != log_last_link_id){
+            log_ltl_count++;
+            log_last_link_id = lid;
+        }
+        log_run.push_back({x, v, spacing, lid, lane});
+    } else if (state == vsWAIT){
+        log_wait_count++;
+    } else if (state == vsEND || state == vsABORT){
+        log_end_count++;
     }
     log_size++;
 }
@@ -1976,17 +1967,30 @@ std::vector<std::pair<std::string, int>> World::get_all_vehicle_states() const {
  */
 std::vector<World::EnterLogEntry> World::build_enter_log_data() const {
     std::vector<EnterLogEntry> result;
+    size_t total_enter = 0;
+    for (const Vehicle *v : vehicles) total_enter += static_cast<size_t>(v->log_ltl_count);
+    result.reserve(total_enter);
 
     for (size_t vi = 0; vi < vehicles.size(); vi++) {
         const Vehicle *v = vehicles[vi];
-        // Scan log_link for link transitions (same logic as build_full_log's log_t_link)
+        if (v->log_ltl_count == 0) continue;
+        size_t n_run = v->log_run.size();
+        if (n_run == 0 || v->log_run_start < 0) continue;
+        size_t run_begin = static_cast<size_t>(v->log_run_start);
+        const auto &chunks = v->log_run.get_chunks();
+        // Scan RUN entries for link transitions (same logic as build_full_log's log_t_link)
         int prev_link_id = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_link_id) {
-                double t = v->log_t_at(i);
-                result.push_back({lid, t, static_cast<int>(vi)});
-                prev_link_id = lid;
+        size_t r_idx = 0;
+        for (size_t ci = 0; ci < chunks.size(); ci++) {
+            const VehicleLogEntry *chunk = chunks[ci];
+            size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, n_run - r_idx);
+            for (size_t j = 0; j < chunk_len; j++, r_idx++) {
+                int lid = chunk[j].link;
+                if (lid >= 0 && lid != prev_link_id) {
+                    double t = v->log_t_at(run_begin + r_idx);
+                    result.push_back({lid, t, static_cast<int>(vi)});
+                    prev_link_id = lid;
+                }
             }
         }
     }
@@ -2002,11 +2006,13 @@ std::vector<World::EnterLogEntry> World::build_enter_log_data() const {
 World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
     CompactFlatLogs fl;
     size_t nv = vehicles.size();
-    fl.offsets.resize(nv + 1);
-    fl.ltl_offsets.resize(nv + 1);
-    fl.n_missing.resize(nv);
+    fl.n_vehicles = nv;
+    fl.offsets.reset(new int64_t[nv + 1]);
+    fl.ltl_offsets.reset(new int64_t[nv + 1]);
+    fl.n_missing.reset(new int[nv]);
 
-    // First pass: compute total sizes
+    // First pass: compute offsets and n_missing in O(nv) using incremental log_ltl_count (no log scan).
+    int nth = resolve_num_threads();
     size_t total_log = 0;
     size_t total_ltl = 0;
     for (size_t vi = 0; vi < nv; vi++) {
@@ -2016,75 +2022,143 @@ World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
             n_missing = static_cast<int>(v->log_t_at(0) / delta_t);
         }
         fl.n_missing[vi] = n_missing;
-        fl.offsets[vi] = total_log;
+        fl.offsets[vi] = static_cast<int64_t>(total_log);
         total_log += v->log_size;
-
-        // log_t_link count
-        size_t ltl_count = 1;  // home entry
-        int prev_lid = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_lid) {
-                ltl_count++;
-                prev_lid = lid;
-            }
-        }
-        if (v->state == vsEND) ltl_count++;
-        fl.ltl_offsets[vi] = total_ltl;
+        fl.ltl_offsets[vi] = static_cast<int64_t>(total_ltl);
+        size_t ltl_count = 1 + static_cast<size_t>(v->log_ltl_count) + (v->state == vsEND ? 1 : 0);
         total_ltl += ltl_count;
     }
-    fl.offsets[nv] = total_log;
-    fl.ltl_offsets[nv] = total_ltl;
+    fl.offsets[nv] = static_cast<int64_t>(total_log);
+    fl.ltl_offsets[nv] = static_cast<int64_t>(total_ltl);
+    fl.total_log = total_log;
+    fl.total_ltl = total_ltl;
 
-    // Allocate
-    fl.log_t.resize(total_log);
-    fl.log_x.resize(total_log);
-    fl.log_v.resize(total_log);
-    fl.log_state.resize(total_log);
-    fl.log_s.resize(total_log);
-    fl.log_lane.resize(total_log);
-    fl.log_link.resize(total_log);
-    fl.ltl_t.resize(total_ltl);
-    fl.ltl_id.resize(total_ltl);
+    // Allocate without upfront zero-fill (second pass writes every element in parallel)
+    fl.log_t.reset(new double[total_log]);
+    fl.log_x.reset(new double[total_log]);
+    fl.log_v.reset(new double[total_log]);
+    fl.log_state.reset(new int[total_log]);
+    fl.log_s.reset(new double[total_log]);
+    fl.log_lane.reset(new int[total_log]);
+    fl.log_link.reset(new int[total_log]);
+    fl.ltl_t.reset(new double[total_ltl]);
+    fl.ltl_id.reset(new int[total_ltl]);
 
-    // Second pass: fill arrays (no home prepend)
+    double *out_t = fl.log_t.get();
+    double *out_x = fl.log_x.get();
+    double *out_v = fl.log_v.get();
+    int *out_state = fl.log_state.get();
+    double *out_s = fl.log_s.get();
+    int *out_lane = fl.log_lane.get();
+    int *out_link = fl.log_link.get();
+    double *out_ltl_t = fl.ltl_t.get();
+    int *out_ltl_id = fl.ltl_id.get();
+
+    // Second pass: fill arrays in parallel per vehicle (disjoint output slices)
+    #pragma omp parallel for schedule(guided) num_threads(nth)
     for (size_t vi = 0; vi < nv; vi++) {
         const Vehicle *v = vehicles[vi];
-        size_t base = fl.offsets[vi];
+        size_t base = static_cast<size_t>(fl.offsets[vi]);
+        size_t n_log = v->log_size;
+        size_t n_run = v->log_run.size();
+        size_t run_begin = (v->log_run_start >= 0 && n_run > 0) ? static_cast<size_t>(v->log_run_start) : n_log;
+        if (run_begin > n_log) run_begin = n_log;
+        size_t run_end = std::min(run_begin + n_run, n_log);
+        size_t tail = n_log - static_cast<size_t>(v->log_end_count);
+        long long first_ts = static_cast<long long>(v->log_first_ts);
+        double dt = delta_t;
 
-        for (size_t i = 0; i < v->log_size; i++) {
+        // Prefix (HOME + WAIT)
+        for (size_t i = 0; i < run_begin; i++) {
             size_t idx = base + i;
-            fl.log_t[idx] = v->log_t_at(i);
-            int st = v->log_state_at(i);
-            fl.log_state[idx] = st;
-            bool is_run = (st == vsRUN);
-            fl.log_x[idx] = is_run ? v->log_x[i] : -1;
-            fl.log_v[idx] = is_run ? v->log_v[i] : -1;
-            fl.log_s[idx] = v->log_s[i];
-            fl.log_lane[idx] = v->log_lane[i];
-            fl.log_link[idx] = v->log_link[i];
+            out_t[idx] = v->log_t_at(i);
+            out_state[idx] = v->log_state_at(i);
+            out_x[idx] = -1.0;
+            out_v[idx] = -1.0;
+            out_s[idx] = -1.0;
+            out_lane[idx] = -1;
+            out_link[idx] = -1;
         }
 
-        // log_t_link
-        size_t ltl_base = fl.ltl_offsets[vi];
+        // RUN segment (and ltl extraction in the same chunk scan)
+        size_t ltl_base = static_cast<size_t>(fl.ltl_offsets[vi]);
         size_t ltl_idx = 0;
-        fl.ltl_t[ltl_base] = v->departure_time;
-        fl.ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
+        out_ltl_t[ltl_base] = v->departure_time;
+        out_ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
         ltl_idx++;
 
-        int prev_lid = -999;
-        for (size_t i = 0; i < v->log_size; i++) {
-            int lid = v->log_link[i];
-            if (lid >= 0 && lid != prev_lid) {
-                fl.ltl_t[ltl_base + ltl_idx] = v->log_t_at(i);
-                fl.ltl_id[ltl_base + ltl_idx] = lid;
-                ltl_idx++;
-                prev_lid = lid;
+        if (run_end > run_begin) {
+            const auto &chunks = v->log_run.get_chunks();
+            size_t run_count = run_end - run_begin;
+            bool fast_run = (run_begin == static_cast<size_t>(1 + v->log_wait_count) && run_end <= tail);
+            int prev_lid = -999;
+            size_t r_idx = 0;
+            for (size_t ci = 0; ci < chunks.size() && r_idx < run_count; ci++) {
+                const VehicleLogEntry *chunk = chunks[ci];
+                size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, run_count - r_idx);
+                if (fast_run) {
+                    size_t pos = base + run_begin + r_idx;
+                    long long ts0 = first_ts + static_cast<long long>(run_begin + r_idx);
+                    for (size_t j = 0; j < chunk_len; j++) {
+                        out_t[pos + j] = static_cast<double>(ts0 + static_cast<long long>(j)) * dt;
+                    }
+                    std::fill_n(out_state + pos, chunk_len, static_cast<int>(vsRUN));
+                    for (size_t j = 0; j < chunk_len; j++) out_x[pos + j] = chunk[j].x;
+                    for (size_t j = 0; j < chunk_len; j++) out_v[pos + j] = chunk[j].v;
+                    for (size_t j = 0; j < chunk_len; j++) out_s[pos + j] = chunk[j].s;
+                    for (size_t j = 0; j < chunk_len; j++) out_lane[pos + j] = chunk[j].lane;
+                    for (size_t j = 0; j < chunk_len; j++) {
+                        int lid = chunk[j].link;
+                        out_link[pos + j] = lid;
+                        if (lid >= 0 && lid != prev_lid) {
+                            out_ltl_t[ltl_base + ltl_idx] = out_t[pos + j];
+                            out_ltl_id[ltl_base + ltl_idx] = lid;
+                            ltl_idx++;
+                            prev_lid = lid;
+                        }
+                    }
+                    r_idx += chunk_len;
+                } else {
+                    for (size_t j = 0; j < chunk_len; j++, r_idx++) {
+                        size_t i = run_begin + r_idx;
+                        size_t idx = base + i;
+                        double t_val = v->log_t_at(i);
+                        int st = v->log_state_at(i);
+                        bool is_run = (st == vsRUN);
+                        const VehicleLogEntry &e = chunk[j];
+                        out_t[idx] = t_val;
+                        out_state[idx] = st;
+                        out_x[idx] = is_run ? e.x : -1.0;
+                        out_v[idx] = is_run ? e.v : -1.0;
+                        out_s[idx] = e.s;
+                        out_lane[idx] = e.lane;
+                        out_link[idx] = e.link;
+                        if (e.link >= 0 && e.link != prev_lid) {
+                            out_ltl_t[ltl_base + ltl_idx] = t_val;
+                            out_ltl_id[ltl_base + ltl_idx] = e.link;
+                            ltl_idx++;
+                            prev_lid = e.link;
+                        }
+                    }
+                }
             }
         }
+
+        // Suffix (END / ABORT)
+        for (size_t i = run_end; i < n_log; i++) {
+            size_t idx = base + i;
+            out_t[idx] = v->log_t_at(i);
+            out_state[idx] = v->log_state_at(i);
+            out_x[idx] = -1.0;
+            out_v[idx] = -1.0;
+            out_s[idx] = -1.0;
+            out_lane[idx] = -1;
+            out_link[idx] = -1;
+        }
+
         if (v->state == vsEND) {
-            fl.ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
-            fl.ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
+            out_ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
+            out_ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
             ltl_idx++;
         }
     }

@@ -37,13 +37,23 @@ TraveledRouteInfo dta_get_traveled_route(const Vehicle *veh) {
         info.entry_times.reserve(veh->_traveled_link_count);
     }
 
-    int prev_lid = -999;
-    for (size_t i = 0; i < veh->log_size; i++){
-        int lid = veh->log_link[i];
-        if (lid >= 0 && lid != prev_lid){
-            info.link_ids.push_back(lid);
-            info.entry_times.push_back(veh->log_t_at(i));
-            prev_lid = lid;
+    size_t n_run = veh->log_run.size();
+    if (n_run > 0 && veh->log_run_start >= 0){
+        size_t run_begin = static_cast<size_t>(veh->log_run_start);
+        const auto &chunks = veh->log_run.get_chunks();
+        int prev_lid = -999;
+        size_t r_idx = 0;
+        for (size_t ci = 0; ci < chunks.size(); ci++){
+            const VehicleLogEntry *chunk = chunks[ci];
+            size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, n_run - r_idx);
+            for (size_t j = 0; j < chunk_len; j++, r_idx++){
+                int lid = chunk[j].link;
+                if (lid >= 0 && lid != prev_lid){
+                    info.link_ids.push_back(lid);
+                    info.entry_times.push_back(veh->log_t_at(run_begin + r_idx));
+                    prev_lid = lid;
+                }
+            }
         }
     }
 
