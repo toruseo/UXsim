@@ -640,11 +640,23 @@ class CppVehicle:
     _LOG_STATE_MAP = ["home", "wait", "run", "end", "abort"]
 
     def _ensure_log_raw(self):
-        """Ensure raw log data is loaded. Triggers batch fetch on first call."""
+        """Ensure raw log data is loaded.
+        Uses single-vehicle C++ extraction when only a few vehicles are inspected, switching to bulk flat extraction once many vehicles are read."""
         if self._log_cache is not None:
             return
+        w = self.W
+        if len(w._veh_by_index) > 64:
+            cur_ts = w._cpp_world.timestep
+            if w._individual_log_timestep != cur_ts:
+                w._individual_log_timestep = cur_ts
+                w._individual_log_fetches = 0
+            if w._individual_log_fetches < 32:
+                int_time = isinstance(w.DELTAT, (int, np.integer))
+                self._log_cache = w._cpp_world.build_vehicle_log(self.id, int_time)
+                w._individual_log_fetches += 1
+                return
         # Batch-fetch all vehicle raw logs at once
-        self.W._build_all_vehicle_log_caches()
+        w._build_all_vehicle_log_caches()
 
     @property
     def log_t(self):
@@ -944,6 +956,8 @@ class CppWorld:
         self._veh_by_index = []  # CppVehicle objects in C++ vehicle index order
         self._synced_states = np.zeros(0, dtype=np.int32)  # C++ vehicle states at the previous _sync_from_cpp
         self._numeric_name_used = False  # True after a custom vehicle name made of digits, which can equal an automatic name
+        self._individual_log_fetches = 0
+        self._individual_log_timestep = -1
 
     def _ensure_cpp_world(self):
         if self._cpp_world_created:
@@ -1400,14 +1414,12 @@ class CppWorld:
 
     def _build_all_vehicle_log_caches(self):
         """Batch-fetch raw log data from C++ for all vehicles.
-        Uses compact flat SoA API (no home prepend) for speed."""
-        flat = self._cpp_world.build_all_vehicle_logs_flat_compact()
-        offsets = flat['offsets']
-        ltl_offsets = flat['ltl_offsets']
+        Uses full flat SoA API (parallel HOME prepend in C++) so Python only takes zero-copy slice views."""
+        int_time = isinstance(self.DELTAT, (int, np.integer))
+        flat = self._cpp_world.build_all_vehicle_logs_flat(int_time)
+        offsets = flat['offsets'].tolist()
+        ltl_offsets = flat['ltl_offsets'].tolist()
         all_log_t = flat['log_t']
-        # In Python mode log_t holds T*DELTAT, which is int when DELTAT is int; match that so pandas outputs render identically
-        if isinstance(self.DELTAT, (int, np.integer)):
-            all_log_t = all_log_t.astype(np.int64)
         all_log_x = flat['log_x']
         all_log_v = flat['log_v']
         all_log_state = flat['log_state']
@@ -1416,44 +1428,19 @@ class CppWorld:
         all_log_link = flat['log_link']
         all_ltl_t = flat['ltl_t']
         all_ltl_id = flat['ltl_id']
-        all_n_missing = flat.get('n_missing')
-        delta_t = self.DELTAT
-        vehicles = self._veh_by_index
-        for i, veh in enumerate(vehicles):
+        for i, veh in enumerate(self._veh_by_index):
             if veh._log_cache is not None:
                 continue
-            s, e = int(offsets[i]), int(offsets[i + 1])
-            ls, le = int(ltl_offsets[i]), int(ltl_offsets[i + 1])
-            log_t = all_log_t[s:e]
-            log_x = all_log_x[s:e]
-            log_v = all_log_v[s:e]
-            log_state = all_log_state[s:e]
-            log_s = all_log_s[s:e]
-            log_lane = all_log_lane[s:e]
-            log_link = all_log_link[s:e]
-            # Prepend home entries if compact format (n_missing available)
-            if all_n_missing is not None:
-                nm = int(all_n_missing[i])
-                if nm > 0:
-                    home_t = np.arange(nm, dtype=all_log_t.dtype) * delta_t
-                    home_fill_f = np.full(nm, -1.0)
-                    home_fill_i = np.full(nm, -1, dtype=np.int32)
-                    home_state = np.zeros(nm, dtype=np.int32)  # 0 = home
-                    log_t = np.concatenate([home_t, log_t])
-                    log_x = np.concatenate([home_fill_f, log_x])
-                    log_v = np.concatenate([home_fill_f, log_v])
-                    log_state = np.concatenate([home_state, log_state])
-                    log_s = np.concatenate([home_fill_f, log_s])
-                    log_lane = np.concatenate([home_fill_i, log_lane])
-                    log_link = np.concatenate([home_fill_i, log_link])
+            s, e = offsets[i], offsets[i + 1]
+            ls, le = ltl_offsets[i], ltl_offsets[i + 1]
             veh._log_cache = {
-                'log_t': log_t,
-                'log_x': log_x,
-                'log_v': log_v,
-                'log_state': log_state,
-                'log_s': log_s,
-                'log_lane': log_lane,
-                'log_link': log_link,
+                'log_t': all_log_t[s:e],
+                'log_x': all_log_x[s:e],
+                'log_v': all_log_v[s:e],
+                'log_state': all_log_state[s:e],
+                'log_s': all_log_s[s:e],
+                'log_lane': all_log_lane[s:e],
+                'log_link': all_log_link[s:e],
                 'log_t_link_t': all_ltl_t[ls:le],
                 'log_t_link_id': all_ltl_id[ls:le],
             }
@@ -1463,7 +1450,6 @@ class CppWorld:
         self._simulation_done = True
         if not self._skip_log_on_terminate:
             self._build_vehicles_enter_log()
-            self._build_all_vehicle_log_caches()
         self.analyzer.basic_analysis()
 
     def _build_vehicles_enter_log(self):

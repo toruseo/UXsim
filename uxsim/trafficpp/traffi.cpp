@@ -794,8 +794,8 @@ Vehicle::Vehicle(
     World *w,
     const string &vehicle_name,
     double departure_time,
-    const string &orig_name,
-    const string &dest_name)
+    Node *orig_node,
+    Node *dest_node)
     : link(nullptr),
       leader(nullptr),
       x(0.0),
@@ -810,26 +810,21 @@ Vehicle::Vehicle(
       lane(0),
       flag_waiting_for_trip_end(0),
       follower(nullptr),
-      dest(nullptr),
+      dest(dest_node),
       route_next_link(nullptr),
       route_choice_flag_on_link(0),
       trip_abort(1),
       arrival_time_link(0.0),
       name(vehicle_name),
       departure_time(departure_time),
-      orig(nullptr),
+      orig(orig_node),
       arrival_time(-1.0),
       travel_time(-1.0),
       flag_trip_aborted(0),
       route_adaptive(0.0),
-      route_choice_uncertainty(0.0),
+      route_choice_uncertainty(w->route_choice_uncertainty),
+      route_preference_size((int)w->links.size()),
       route_choice_principle(rcpDUO){
-    orig = w->nodes_map[orig_name];
-    dest = w->nodes_map[dest_name];
-
-    route_preference_size = (int)w->links.size();
-    route_choice_uncertainty = w->route_choice_uncertainty;
-
     // Incremental tracking for no_cyclic_routing and specified_route
     if (w->no_cyclic_routing){
         _traveled_nodes.assign(w->nodes.size(), false);
@@ -851,6 +846,14 @@ Vehicle::Vehicle(
     w->vehicles_living.push_back(this);
     w->vehicles_running.push_back(nullptr);
 }
+
+Vehicle::Vehicle(
+    World *w,
+    const string &vehicle_name,
+    double departure_time,
+    const string &orig_name,
+    const string &dest_name)
+    : Vehicle(w, vehicle_name, departure_time, w->nodes_map[orig_name], w->nodes_map[dest_name]){}
 
 /**
  * @brief Apply Newell's car-following model (computes x_next only).
@@ -1309,7 +1312,10 @@ World::World(
 World::~World(){
     // Reset writer to avoid calling into Python stdout during destruction
     writer = &std::cout;
-    for (auto veh : vehicles) delete veh;
+    for (auto veh : vehicles) {
+        if (!veh->pooled) delete veh;
+    }
+    vehicle_pool.destroy_all();
     for (auto ln : links) delete ln;
     for (auto nd : nodes) delete nd;
     vehicles.clear();
@@ -2243,19 +2249,34 @@ inline void add_demand(
     int ts_start = (int)(start_t / w->delta_t);
     int ts_end = (int)(end_t / w->delta_t);
     double demand = 0.0;
+    Node *orig_node = nullptr;
+    Node *dest_node = nullptr;
+    vector<Link *> links_pref;
+    bool resolved = false;
     for (int ts = ts_start; ts < ts_end; ts++){
         demand += flow * w->delta_t;
         while (demand >= (double)w->delta_n){
-            // create new vehicle
-            Vehicle *v = new Vehicle(
+            if (!resolved){
+                orig_node = w->nodes_map[orig_name];
+                dest_node = w->nodes_map[dest_name];
+                if (!links_preferred_str.empty()){
+                    links_pref.reserve(links_preferred_str.size());
+                    for (const auto &ln_str : links_preferred_str){
+                        links_pref.push_back(w->links_map[ln_str]);
+                    }
+                }
+                resolved = true;
+            }
+            // Allocate from World's contiguous VehiclePool slab
+            Vehicle *v = w->vehicle_pool.emplace(
                 w,
                 std::to_string(w->vehicle_id),
                 (double)ts * w->delta_t,
-                orig_name,
-                dest_name);
+                orig_node,
+                dest_node);
 
-            for (auto ln_str : links_preferred_str){
-                v->links_preferred.push_back(w->links_map[ln_str]);
+            if (!links_pref.empty()){
+                v->links_preferred = links_pref;
             }
 
             demand -= (double)w->delta_n;
@@ -2301,6 +2322,170 @@ std::vector<World::EnterLogEntry> World::build_enter_log_data() const {
     return result;
 }
 
+static inline int compute_vehicle_n_missing(const Vehicle *v, double dt) {
+    if (v->log_size > 0 && v->log_t_at(0) > 0) {
+        return static_cast<int>(v->log_t_at(0) / dt);
+    }
+    return 0;
+}
+
+static inline size_t compute_vehicle_ltl_count(const Vehicle *v) {
+    return 1 + v->log_link_transitions.size() + (v->state == vsEND ? 1 : 0);
+}
+
+static inline void fill_vehicle_log_slice(
+    const Vehicle *v,
+    double dt,
+    bool int_time,
+    size_t nm,
+    size_t base,
+    size_t ltl_base,
+    double *out_t_f64,
+    int64_t *out_t_i64,
+    double *out_x,
+    double *out_v,
+    int *out_state,
+    double *out_s,
+    int *out_lane,
+    int *out_link,
+    double *out_ltl_t,
+    int *out_ltl_id)
+{
+    const int64_t dt_i64 = static_cast<int64_t>(dt);
+    const bool exact_int_dt = int_time && (dt == static_cast<double>(dt_i64));
+
+    // Prepended HOME entries (used by full flat / single-vehicle builders; nm == 0 for compact)
+    if (nm > 0) {
+        if (int_time) {
+            if (exact_int_dt) {
+                for (size_t j = 0; j < nm; j++) {
+                    out_t_i64[base + j] = static_cast<int64_t>(j) * dt_i64;
+                }
+            } else {
+                for (size_t j = 0; j < nm; j++) {
+                    out_t_i64[base + j] = static_cast<int64_t>(static_cast<double>(j) * dt);
+                }
+            }
+        } else {
+            for (size_t j = 0; j < nm; j++) {
+                out_t_f64[base + j] = static_cast<double>(j) * dt;
+            }
+        }
+        std::fill_n(out_x + base, nm, -1.0);
+        std::fill_n(out_v + base, nm, -1.0);
+        std::fill_n(out_state + base, nm, static_cast<int>(vsHOME));
+        std::fill_n(out_s + base, nm, -1.0);
+        std::fill_n(out_lane + base, nm, -1);
+        std::fill_n(out_link + base, nm, -1);
+        base += nm;
+    }
+
+    size_t n_log = v->log_size;
+    size_t n_run = v->log_run.size();
+    size_t run_begin = (v->log_run_start >= 0 && n_run > 0) ? static_cast<size_t>(v->log_run_start) : n_log;
+    if (run_begin > n_log) run_begin = n_log;
+    size_t run_end = std::min(run_begin + n_run, n_log);
+    size_t tail = n_log - static_cast<size_t>(v->log_end_count);
+    long long first_ts = static_cast<long long>(v->log_first_ts);
+
+    // Prefix (HOME + WAIT)
+    for (size_t i = 0; i < run_begin; i++) {
+        size_t idx = base + i;
+        if (int_time) out_t_i64[idx] = static_cast<int64_t>(v->log_t_at(i));
+        else          out_t_f64[idx] = v->log_t_at(i);
+        out_state[idx] = v->log_state_at(i);
+        out_x[idx] = -1.0;
+        out_v[idx] = -1.0;
+        out_s[idx] = -1.0;
+        out_lane[idx] = -1;
+        out_link[idx] = -1;
+    }
+
+    // RUN segment
+    if (run_end > run_begin) {
+        const auto &chunks = v->log_run.get_chunks();
+        size_t run_count = run_end - run_begin;
+        bool fast_run = (run_begin == static_cast<size_t>(1 + v->log_wait_count) && run_end <= tail);
+        size_t r_idx = 0;
+        for (size_t ci = 0; ci < chunks.size() && r_idx < run_count; ci++) {
+            const VehicleLogEntry *chunk = chunks[ci];
+            size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, run_count - r_idx);
+            if (fast_run) {
+                size_t pos = base + run_begin + r_idx;
+                long long ts0 = first_ts + static_cast<long long>(run_begin + r_idx);
+                if (int_time) {
+                    if (exact_int_dt) {
+                        for (size_t j = 0; j < chunk_len; j++) {
+                            out_t_i64[pos + j] = static_cast<int64_t>(ts0 + static_cast<long long>(j)) * dt_i64;
+                        }
+                    } else {
+                        for (size_t j = 0; j < chunk_len; j++) {
+                            out_t_i64[pos + j] = static_cast<int64_t>(static_cast<double>(ts0 + static_cast<long long>(j)) * dt);
+                        }
+                    }
+                } else {
+                    for (size_t j = 0; j < chunk_len; j++) {
+                        out_t_f64[pos + j] = static_cast<double>(ts0 + static_cast<long long>(j)) * dt;
+                    }
+                }
+                std::fill_n(out_state + pos, chunk_len, static_cast<int>(vsRUN));
+                for (size_t j = 0; j < chunk_len; j++) out_x[pos + j] = chunk[j].x;
+                for (size_t j = 0; j < chunk_len; j++) out_v[pos + j] = chunk[j].v;
+                for (size_t j = 0; j < chunk_len; j++) out_s[pos + j] = chunk[j].s;
+                for (size_t j = 0; j < chunk_len; j++) out_lane[pos + j] = chunk[j].lane;
+                for (size_t j = 0; j < chunk_len; j++) out_link[pos + j] = chunk[j].link;
+                r_idx += chunk_len;
+            } else {
+                for (size_t j = 0; j < chunk_len; j++, r_idx++) {
+                    size_t i = run_begin + r_idx;
+                    size_t idx = base + i;
+                    double t_val = v->log_t_at(i);
+                    int st = v->log_state_at(i);
+                    bool is_run = (st == vsRUN);
+                    const VehicleLogEntry &e = chunk[j];
+                    if (int_time) out_t_i64[idx] = static_cast<int64_t>(t_val);
+                    else          out_t_f64[idx] = t_val;
+                    out_state[idx] = st;
+                    out_x[idx] = is_run ? e.x : -1.0;
+                    out_v[idx] = is_run ? e.v : -1.0;
+                    out_s[idx] = e.s;
+                    out_lane[idx] = e.lane;
+                    out_link[idx] = e.link;
+                }
+            }
+        }
+    }
+
+    // Suffix (END / ABORT)
+    for (size_t i = run_end; i < n_log; i++) {
+        size_t idx = base + i;
+        if (int_time) out_t_i64[idx] = static_cast<int64_t>(v->log_t_at(i));
+        else          out_t_f64[idx] = v->log_t_at(i);
+        out_state[idx] = v->log_state_at(i);
+        out_x[idx] = -1.0;
+        out_v[idx] = -1.0;
+        out_s[idx] = -1.0;
+        out_lane[idx] = -1;
+        out_link[idx] = -1;
+    }
+
+    // log_t_link directly from incremental link-entry transitions (no log scan)
+    size_t ltl_idx = 0;
+    out_ltl_t[ltl_base] = v->departure_time;
+    out_ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
+    ltl_idx++;
+
+    for (const auto &tr : v->log_link_transitions) {
+        out_ltl_t[ltl_base + ltl_idx] = v->log_t_at(static_cast<size_t>(tr.first));
+        out_ltl_id[ltl_base + ltl_idx] = tr.second;
+        ltl_idx++;
+    }
+    if (v->state == vsEND) {
+        out_ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
+        out_ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
+    }
+}
+
 /**
  * @brief Compact version of build_all_vehicle_logs_flat.
  * No home prepend — only actual log entries (log_size per vehicle).
@@ -2320,16 +2505,11 @@ World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
     size_t total_ltl = 0;
     for (size_t vi = 0; vi < nv; vi++) {
         const Vehicle *v = vehicles[vi];
-        int n_missing = 0;
-        if (v->log_size > 0 && v->log_t_at(0) > 0) {
-            n_missing = static_cast<int>(v->log_t_at(0) / delta_t);
-        }
-        fl.n_missing[vi] = n_missing;
+        fl.n_missing[vi] = compute_vehicle_n_missing(v, delta_t);
         fl.offsets[vi] = static_cast<int64_t>(total_log);
         total_log += v->log_size;
         fl.ltl_offsets[vi] = static_cast<int64_t>(total_ltl);
-        size_t ltl_count = 1 + v->log_link_transitions.size() + (v->state == vsEND ? 1 : 0);
-        total_ltl += ltl_count;
+        total_ltl += compute_vehicle_ltl_count(v);
     }
     fl.offsets[nv] = static_cast<int64_t>(total_log);
     fl.ltl_offsets[nv] = static_cast<int64_t>(total_ltl);
@@ -2360,101 +2540,119 @@ World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
     // Second pass: fill arrays in parallel per vehicle (disjoint output slices)
     #pragma omp parallel for schedule(guided) num_threads(nth)
     for (size_t vi = 0; vi < nv; vi++) {
-        const Vehicle *v = vehicles[vi];
-        size_t base = static_cast<size_t>(fl.offsets[vi]);
-        size_t n_log = v->log_size;
-        size_t n_run = v->log_run.size();
-        size_t run_begin = (v->log_run_start >= 0 && n_run > 0) ? static_cast<size_t>(v->log_run_start) : n_log;
-        if (run_begin > n_log) run_begin = n_log;
-        size_t run_end = std::min(run_begin + n_run, n_log);
-        size_t tail = n_log - static_cast<size_t>(v->log_end_count);
-        long long first_ts = static_cast<long long>(v->log_first_ts);
-        double dt = delta_t;
-
-        // Prefix (HOME + WAIT)
-        for (size_t i = 0; i < run_begin; i++) {
-            size_t idx = base + i;
-            out_t[idx] = v->log_t_at(i);
-            out_state[idx] = v->log_state_at(i);
-            out_x[idx] = -1.0;
-            out_v[idx] = -1.0;
-            out_s[idx] = -1.0;
-            out_lane[idx] = -1;
-            out_link[idx] = -1;
-        }
-
-        // RUN segment
-        if (run_end > run_begin) {
-            const auto &chunks = v->log_run.get_chunks();
-            size_t run_count = run_end - run_begin;
-            bool fast_run = (run_begin == static_cast<size_t>(1 + v->log_wait_count) && run_end <= tail);
-            size_t r_idx = 0;
-            for (size_t ci = 0; ci < chunks.size() && r_idx < run_count; ci++) {
-                const VehicleLogEntry *chunk = chunks[ci];
-                size_t chunk_len = std::min(VehicleLogBuffer::CHUNK_SIZE, run_count - r_idx);
-                if (fast_run) {
-                    size_t pos = base + run_begin + r_idx;
-                    long long ts0 = first_ts + static_cast<long long>(run_begin + r_idx);
-                    for (size_t j = 0; j < chunk_len; j++) {
-                        out_t[pos + j] = static_cast<double>(ts0 + static_cast<long long>(j)) * dt;
-                    }
-                    std::fill_n(out_state + pos, chunk_len, static_cast<int>(vsRUN));
-                    for (size_t j = 0; j < chunk_len; j++) out_x[pos + j] = chunk[j].x;
-                    for (size_t j = 0; j < chunk_len; j++) out_v[pos + j] = chunk[j].v;
-                    for (size_t j = 0; j < chunk_len; j++) out_s[pos + j] = chunk[j].s;
-                    for (size_t j = 0; j < chunk_len; j++) out_lane[pos + j] = chunk[j].lane;
-                    for (size_t j = 0; j < chunk_len; j++) out_link[pos + j] = chunk[j].link;
-                    r_idx += chunk_len;
-                } else {
-                    for (size_t j = 0; j < chunk_len; j++, r_idx++) {
-                        size_t i = run_begin + r_idx;
-                        size_t idx = base + i;
-                        double t_val = v->log_t_at(i);
-                        int st = v->log_state_at(i);
-                        bool is_run = (st == vsRUN);
-                        const VehicleLogEntry &e = chunk[j];
-                        out_t[idx] = t_val;
-                        out_state[idx] = st;
-                        out_x[idx] = is_run ? e.x : -1.0;
-                        out_v[idx] = is_run ? e.v : -1.0;
-                        out_s[idx] = e.s;
-                        out_lane[idx] = e.lane;
-                        out_link[idx] = e.link;
-                    }
-                }
-            }
-        }
-
-        // Suffix (END / ABORT)
-        for (size_t i = run_end; i < n_log; i++) {
-            size_t idx = base + i;
-            out_t[idx] = v->log_t_at(i);
-            out_state[idx] = v->log_state_at(i);
-            out_x[idx] = -1.0;
-            out_v[idx] = -1.0;
-            out_s[idx] = -1.0;
-            out_lane[idx] = -1;
-            out_link[idx] = -1;
-        }
-
-        // log_t_link directly from incremental link-entry transitions (no log scan)
-        size_t ltl_base = static_cast<size_t>(fl.ltl_offsets[vi]);
-        size_t ltl_idx = 0;
-        out_ltl_t[ltl_base] = v->departure_time;
-        out_ltl_id[ltl_base] = Vehicle::LOG_T_LINK_HOME;
-        ltl_idx++;
-
-        for (const auto &tr : v->log_link_transitions) {
-            out_ltl_t[ltl_base + ltl_idx] = v->log_t_at(static_cast<size_t>(tr.first));
-            out_ltl_id[ltl_base + ltl_idx] = tr.second;
-            ltl_idx++;
-        }
-        if (v->state == vsEND) {
-            out_ltl_t[ltl_base + ltl_idx] = (v->arrival_time >= 0) ? v->arrival_time : -1.0;
-            out_ltl_id[ltl_base + ltl_idx] = Vehicle::LOG_T_LINK_END;
-            ltl_idx++;
-        }
+        fill_vehicle_log_slice(
+            vehicles[vi], delta_t, false, 0,
+            static_cast<size_t>(fl.offsets[vi]),
+            static_cast<size_t>(fl.ltl_offsets[vi]),
+            out_t, nullptr, out_x, out_v, out_state, out_s, out_lane, out_link,
+            out_ltl_t, out_ltl_id);
     }
+
+    return fl;
+}
+
+/**
+ * @brief Full flat SoA log for all vehicles (includes prepended HOME entries).
+ * Eliminates Python-side per-vehicle np.concatenate and int64 cast overhead.
+ */
+World::FullFlatLogs World::build_all_vehicle_logs_flat(bool int_time) const {
+    FullFlatLogs fl;
+    size_t nv = vehicles.size();
+    fl.n_vehicles = nv;
+    fl.int_time = int_time;
+    fl.offsets.reset(new int64_t[nv + 1]);
+    fl.ltl_offsets.reset(new int64_t[nv + 1]);
+
+    int nth = resolve_num_threads();
+    std::unique_ptr<int[]> n_missing(new int[nv]);
+    size_t total_log = 0;
+    size_t total_ltl = 0;
+    for (size_t vi = 0; vi < nv; vi++) {
+        const Vehicle *v = vehicles[vi];
+        int nm = compute_vehicle_n_missing(v, delta_t);
+        n_missing[vi] = nm;
+        fl.offsets[vi] = static_cast<int64_t>(total_log);
+        total_log += static_cast<size_t>(nm) + v->log_size;
+        fl.ltl_offsets[vi] = static_cast<int64_t>(total_ltl);
+        total_ltl += compute_vehicle_ltl_count(v);
+    }
+    fl.offsets[nv] = static_cast<int64_t>(total_log);
+    fl.ltl_offsets[nv] = static_cast<int64_t>(total_ltl);
+    fl.total_log = total_log;
+    fl.total_ltl = total_ltl;
+
+    if (int_time) fl.log_t_i64.reset(new int64_t[total_log]);
+    else          fl.log_t_f64.reset(new double[total_log]);
+    fl.log_x.reset(new double[total_log]);
+    fl.log_v.reset(new double[total_log]);
+    fl.log_state.reset(new int[total_log]);
+    fl.log_s.reset(new double[total_log]);
+    fl.log_lane.reset(new int[total_log]);
+    fl.log_link.reset(new int[total_log]);
+    fl.ltl_t.reset(new double[total_ltl]);
+    fl.ltl_id.reset(new int[total_ltl]);
+
+    double *out_t_f64 = fl.log_t_f64.get();
+    int64_t *out_t_i64 = fl.log_t_i64.get();
+    double *out_x = fl.log_x.get();
+    double *out_v = fl.log_v.get();
+    int *out_state = fl.log_state.get();
+    double *out_s = fl.log_s.get();
+    int *out_lane = fl.log_lane.get();
+    int *out_link = fl.log_link.get();
+    double *out_ltl_t = fl.ltl_t.get();
+    int *out_ltl_id = fl.ltl_id.get();
+
+    #pragma omp parallel for schedule(guided) num_threads(nth)
+    for (size_t vi = 0; vi < nv; vi++) {
+        fill_vehicle_log_slice(
+            vehicles[vi], delta_t, int_time, static_cast<size_t>(n_missing[vi]),
+            static_cast<size_t>(fl.offsets[vi]),
+            static_cast<size_t>(fl.ltl_offsets[vi]),
+            out_t_f64, out_t_i64, out_x, out_v, out_state, out_s, out_lane, out_link,
+            out_ltl_t, out_ltl_id);
+    }
+
+    return fl;
+}
+
+/**
+ * @brief Build full log arrays (with HOME prepend) for a single vehicle by index.
+ * Avoids materializing all-vehicle flat arrays when only a few vehicles are inspected.
+ */
+World::FullFlatLogs World::build_vehicle_log_single(int vehicle_index, bool int_time) const {
+    if (vehicle_index < 0 || static_cast<size_t>(vehicle_index) >= vehicles.size()) {
+        throw std::out_of_range("build_vehicle_log_single: index out of range");
+    }
+    const Vehicle *v = vehicles[static_cast<size_t>(vehicle_index)];
+    int nm = compute_vehicle_n_missing(v, delta_t);
+    size_t total_log = static_cast<size_t>(nm) + v->log_size;
+    size_t total_ltl = compute_vehicle_ltl_count(v);
+
+    FullFlatLogs fl;
+    fl.n_vehicles = 1;
+    fl.int_time = int_time;
+    fl.total_log = total_log;
+    fl.total_ltl = total_ltl;
+
+    if (int_time) fl.log_t_i64.reset(new int64_t[total_log]);
+    else          fl.log_t_f64.reset(new double[total_log]);
+    fl.log_x.reset(new double[total_log]);
+    fl.log_v.reset(new double[total_log]);
+    fl.log_state.reset(new int[total_log]);
+    fl.log_s.reset(new double[total_log]);
+    fl.log_lane.reset(new int[total_log]);
+    fl.log_link.reset(new int[total_log]);
+    fl.ltl_t.reset(new double[total_ltl]);
+    fl.ltl_id.reset(new int[total_ltl]);
+
+    fill_vehicle_log_slice(
+        v, delta_t, int_time, static_cast<size_t>(nm),
+        0, 0,
+        fl.log_t_f64.get(), fl.log_t_i64.get(),
+        fl.log_x.get(), fl.log_v.get(), fl.log_state.get(),
+        fl.log_s.get(), fl.log_lane.get(), fl.log_link.get(),
+        fl.ltl_t.get(), fl.ltl_id.get());
 
     return fl;
 }

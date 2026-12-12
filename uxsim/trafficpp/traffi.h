@@ -363,6 +363,7 @@ struct alignas(64) Vehicle {
     // Link-entry transitions recorded at log_append time as (log_index, link_id) pairs.
     // Eliminates full log scans in build_enter_log_data, flat ltl export, and dta_get_traveled_route.
     vector<pair<int, int>> log_link_transitions;
+    bool pooled = false; // true when allocated inside World::vehicle_pool
 
     Vehicle(
         World *w,
@@ -370,6 +371,12 @@ struct alignas(64) Vehicle {
         double departure_time,
         const string &orig_name,
         const string &dest_name);
+    Vehicle(
+        World *w,
+        const string &vehicle_name,
+        double departure_time,
+        Node *orig_node,
+        Node *dest_node);
 
     void end_trip();
     // Newell car-following: computes x_next only (no state change), read as an independent pass
@@ -401,6 +408,60 @@ struct alignas(64) Vehicle {
     static constexpr int LOG_T_LINK_HOME = -1;
     static constexpr int LOG_T_LINK_END  = -2;
 
+};
+
+// Chunked slab allocator for Vehicle objects.
+// Allocates 64-byte-aligned contiguous blocks (growing 64 -> 1024 slots) so Vehicle pointers stay stable
+// for World's lifetime while improving spatial locality and avoiding per-vehicle malloc/free overhead.
+class VehiclePool {
+public:
+    static constexpr size_t INITIAL_CHUNK_SIZE = 64;
+    static constexpr size_t MAX_CHUNK_SIZE = 1024;
+
+    VehiclePool() = default;
+    ~VehiclePool() { destroy_all(); }
+    VehiclePool(const VehiclePool &) = delete;
+    VehiclePool &operator=(const VehiclePool &) = delete;
+
+    template <typename... Args>
+    Vehicle *emplace(Args &&...args) {
+        if (cur_idx == cur_cap) {
+            size_t cap = chunks.empty() ? INITIAL_CHUNK_SIZE : std::min(cur_cap * 2, MAX_CHUNK_SIZE);
+            void *mem = ::operator new(sizeof(Vehicle) * cap, std::align_val_t{alignof(Vehicle)});
+            chunks.push_back({static_cast<Vehicle *>(mem), 0, cap});
+            cur_idx = 0;
+            cur_cap = cap;
+        }
+        Chunk &ch = chunks.back();
+        Vehicle *slot = ch.data + cur_idx;
+        ::new (slot) Vehicle(std::forward<Args>(args)...);
+        slot->pooled = true;
+        cur_idx++;
+        ch.used = cur_idx;
+        return slot;
+    }
+
+    void destroy_all() {
+        for (auto &ch : chunks) {
+            for (size_t j = 0; j < ch.used; j++) {
+                ch.data[j].~Vehicle();
+            }
+            ::operator delete(ch.data, std::align_val_t{alignof(Vehicle)});
+        }
+        chunks.clear();
+        cur_idx = 0;
+        cur_cap = 0;
+    }
+
+private:
+    struct Chunk {
+        Vehicle *data;
+        size_t used;
+        size_t cap;
+    };
+    vector<Chunk> chunks;
+    size_t cur_idx = 0;
+    size_t cur_cap = 0;
 };
 
 // -----------------------------------------------------------------------
@@ -436,6 +497,7 @@ struct World {
     int vehicle_id;
 
     // Collections of objects
+    VehiclePool vehicle_pool;
     vector<Vehicle *> vehicles;         //all state
     // HOME departure schedule: departure_buckets[ts] holds the vehicles (id ascending, since `vehicles` is in id order) whose first departing timestep is ts.
     // main_loop adds vehicles[departures_scanned ..] to it on entry, and a bucket keeps its vehicles after they have departed.
@@ -635,5 +697,28 @@ struct World {
         std::unique_ptr<int64_t[]> ltl_offsets;  // size = n_vehicles + 1
     };
     CompactFlatLogs build_all_vehicle_logs_flat_compact() const;
+
+    // Full flat SoA log for all vehicles (includes prepended HOME entries).
+    // When int_time is true, log_t is emitted directly as int64_t (log_t_i64) so Python needs no float->int cast.
+    struct FullFlatLogs {
+        size_t total_log = 0;
+        size_t total_ltl = 0;
+        size_t n_vehicles = 0;
+        bool int_time = false;
+        std::unique_ptr<double[]>  log_t_f64;
+        std::unique_ptr<int64_t[]> log_t_i64;
+        std::unique_ptr<double[]>  log_x;
+        std::unique_ptr<double[]>  log_v;
+        std::unique_ptr<int[]>     log_state;
+        std::unique_ptr<double[]>  log_s;
+        std::unique_ptr<int[]>     log_lane;
+        std::unique_ptr<int[]>     log_link;
+        std::unique_ptr<int64_t[]> offsets;      // size = n_vehicles + 1
+        std::unique_ptr<double[]>  ltl_t;
+        std::unique_ptr<int[]>     ltl_id;
+        std::unique_ptr<int64_t[]> ltl_offsets;  // size = n_vehicles + 1
+    };
+    FullFlatLogs build_all_vehicle_logs_flat(bool int_time = false) const;
+    FullFlatLogs build_vehicle_log_single(int vehicle_index, bool int_time = false) const;
 
 };
