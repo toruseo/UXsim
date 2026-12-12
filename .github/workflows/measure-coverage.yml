@@ -42,8 +42,9 @@ jobs:
         cmake --build build_cov
     - name: Run tests for C++ coverage
       run: |
-        UXSIM_CPP_DIR=$(python3 -c "import importlib.util, os; spec=importlib.util.find_spec('uxsim.uxsim_cpp'); print(os.path.dirname(spec.origin) if spec and spec.origin else 'uxsim')")
-        cp build_cov/uxsim_cpp*.so "$UXSIM_CPP_DIR/" 2>/dev/null || cp build_cov/*.so "$UXSIM_CPP_DIR/" 2>/dev/null || true
+        # Overwrite the exact file that is imported: the installed one is uxsim_cpp.abi3.so, while this plain CMake build is named uxsim_cpp.cpython-3XX-*.so.
+        UXSIM_CPP_SO=$(python3 -c "import importlib.util; print(importlib.util.find_spec('uxsim.uxsim_cpp').origin)")
+        cp build_cov/uxsim_cpp*.so "$UXSIM_CPP_SO"
         python3 -m pytest tests/test_cpp_build.py tests/test_cpp_mode.py --reruns 5 -q
     - name: Collect C++ coverage
       run: |
