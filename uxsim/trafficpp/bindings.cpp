@@ -613,6 +613,42 @@ NB_MODULE(uxsim_cpp, m) {
                  return d;
              },
              "Build compact flat SoA logs (no home prepend). Includes n_missing array.")
+        .def("build_all_vehicle_logs_flat", [](const World &w, bool int_time) -> nb::dict {
+                 auto fl = w.build_all_vehicle_logs_flat(int_time);
+                 nb::dict d;
+                 if (fl.int_time) d["log_t"] = make_numpy_own(std::move(fl.log_t_i64), fl.total_log);
+                 else             d["log_t"] = make_numpy_own(std::move(fl.log_t_f64), fl.total_log);
+                 d["log_x"] = make_numpy_own(std::move(fl.log_x), fl.total_log);
+                 d["log_v"] = make_numpy_own(std::move(fl.log_v), fl.total_log);
+                 d["log_state"] = make_numpy_own(std::move(fl.log_state), fl.total_log);
+                 d["log_s"] = make_numpy_own(std::move(fl.log_s), fl.total_log);
+                 d["log_lane"] = make_numpy_own(std::move(fl.log_lane), fl.total_log);
+                 d["log_link"] = make_numpy_own(std::move(fl.log_link), fl.total_log);
+                 d["offsets"] = make_numpy_own(std::move(fl.offsets), fl.n_vehicles + 1);
+                 d["ltl_t"] = make_numpy_own(std::move(fl.ltl_t), fl.total_ltl);
+                 d["ltl_id"] = make_numpy_own(std::move(fl.ltl_id), fl.total_ltl);
+                 d["ltl_offsets"] = make_numpy_own(std::move(fl.ltl_offsets), fl.n_vehicles + 1);
+                 return d;
+             },
+             nb::arg("int_time") = false,
+             "Build full flat SoA logs (with home prepend). Emits int64 log_t when int_time=True.")
+        .def("build_vehicle_log", [](const World &w, int vehicle_index, bool int_time) -> nb::dict {
+                 auto fl = w.build_vehicle_log_single(vehicle_index, int_time);
+                 nb::dict d;
+                 if (fl.int_time) d["log_t"] = make_numpy_own(std::move(fl.log_t_i64), fl.total_log);
+                 else             d["log_t"] = make_numpy_own(std::move(fl.log_t_f64), fl.total_log);
+                 d["log_x"] = make_numpy_own(std::move(fl.log_x), fl.total_log);
+                 d["log_v"] = make_numpy_own(std::move(fl.log_v), fl.total_log);
+                 d["log_state"] = make_numpy_own(std::move(fl.log_state), fl.total_log);
+                 d["log_s"] = make_numpy_own(std::move(fl.log_s), fl.total_log);
+                 d["log_lane"] = make_numpy_own(std::move(fl.log_lane), fl.total_log);
+                 d["log_link"] = make_numpy_own(std::move(fl.log_link), fl.total_log);
+                 d["log_t_link_t"] = make_numpy_own(std::move(fl.ltl_t), fl.total_ltl);
+                 d["log_t_link_id"] = make_numpy_own(std::move(fl.ltl_id), fl.total_ltl);
+                 return d;
+             },
+             nb::arg("vehicle_index"), nb::arg("int_time") = false,
+             "Build full log dict (with home prepend) for a single vehicle by index.")
         .def("build_enter_log_data", [](const World &w) -> nb::dict {
                  auto entries = w.build_enter_log_data();
                  size_t n = entries.size();

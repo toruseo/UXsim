@@ -636,4 +636,27 @@ struct World {
     };
     CompactFlatLogs build_all_vehicle_logs_flat_compact() const;
 
+    // Full flat SoA log for all vehicles (includes prepended HOME entries).
+    // When int_time is true, log_t is emitted directly as int64_t (log_t_i64) so Python needs no float->int cast.
+    struct FullFlatLogs {
+        size_t total_log = 0;
+        size_t total_ltl = 0;
+        size_t n_vehicles = 0;
+        bool int_time = false;
+        std::unique_ptr<double[]>  log_t_f64;
+        std::unique_ptr<int64_t[]> log_t_i64;
+        std::unique_ptr<double[]>  log_x;
+        std::unique_ptr<double[]>  log_v;
+        std::unique_ptr<int[]>     log_state;
+        std::unique_ptr<double[]>  log_s;
+        std::unique_ptr<int[]>     log_lane;
+        std::unique_ptr<int[]>     log_link;
+        std::unique_ptr<int64_t[]> offsets;      // size = n_vehicles + 1
+        std::unique_ptr<double[]>  ltl_t;
+        std::unique_ptr<int[]>     ltl_id;
+        std::unique_ptr<int64_t[]> ltl_offsets;  // size = n_vehicles + 1
+    };
+    FullFlatLogs build_all_vehicle_logs_flat(bool int_time = false) const;
+    FullFlatLogs build_vehicle_log_single(int vehicle_index, bool int_time = false) const;
+
 };
