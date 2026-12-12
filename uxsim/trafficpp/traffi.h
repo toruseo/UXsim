@@ -362,11 +362,14 @@ struct alignas(64) Vehicle {
     // before the RUN update pass so leaders are read at their pre-move position (order-neutral).
     // car_follow_newell, update and log_data take the World as a parameter because the member w lies outside the first cache line.
     void car_follow_newell(const World *w);
+    void car_follow_newell_link(double vmax_dt, double gap_offset, double lk_len);
     // update() drives the HOME/WAIT/RUN/END state machine (structural parity with Python's
     // Vehicle.update). snap_leader is the pre-pass queue-position leader supplied by the RUN
     // pass so log_data() can reproduce the id-ordered leader-spacing read; nullptr for the
     // WAIT/HOME passes and the end_trip tail entry.
     void update(World *w, Vehicle *snap_leader = nullptr);
+    void update_run_body(World *w, Link *lk, double lk_len, double dt);
+    void handle_link_end(World *w, Link *lk);
     void route_next_link_choice(const vector<Link*>& linkset, std::mt19937 &rng);
     void enforce_route(vector<Link*> route);
     void record_travel_time(Link *link, double t);
@@ -531,12 +534,15 @@ struct World {
     int resolve_num_threads() const;
 
     void duo_update_preference(double weight);
+    void duo_update_preference_parallel_work(double weight, const vector<const int *> &start_rows, const vector<int> &end_ids);
     void route_choice_duo();
     void route_choice_duo_gradual();
 
     // All-pairs shortest path (Dijkstra from each source).
     // Results are written into rsa_dist / rsa_next.
     void route_search_all(const vector<vector<double>> &adj, double infty);
+    void route_search_all_prepare(const vector<vector<double>> &adj, double &infty);
+    void route_search_all_parallel_work(int nsize, double infty);
 
     // Enumerate k random routes between all reachable node pairs
     map<pair<int,int>, vector<vector<int>>>

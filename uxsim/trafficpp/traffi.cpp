@@ -785,13 +785,13 @@ Vehicle::Vehicle(
  * independent of the intra-link processing order and of the OpenMP thread count. The leader is
  * this->leader (the maintained same-link leader pointer, nullptr once the leader leaves).
  */
-void Vehicle::car_follow_newell(const World *w){
+inline void Vehicle::car_follow_newell_link(double vmax_dt, double gap_offset, double lk_len){
     // free-flow
-    x_next = x + link->vmax * w->delta_t;
+    x_next = x + vmax_dt;
 
     // congested (use delta_per_lane for multi-lane car following)
     if (leader != nullptr){
-        double gap = leader->x - link->delta_per_lane * w->delta_n;
+        double gap = leader->x - gap_offset;
         if (gap < x){
             gap = x;
         }
@@ -806,9 +806,57 @@ void Vehicle::car_follow_newell(const World *w){
     }
 
     // clamp to link length, carry over residual as move_remain
-    if (x_next > link->length){
-        move_remain = x_next - link->length;
-        x_next = link->length;
+    if (x_next > lk_len){
+        move_remain = x_next - lk_len;
+        x_next = lk_len;
+    }
+}
+
+void Vehicle::car_follow_newell(const World *w){
+    car_follow_newell_link(link->vmax * w->delta_t, link->delta_per_lane * w->delta_n, link->length);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void Vehicle::handle_link_end(World *w, Link *lk){
+    if (lk->end_node == dest){
+        // prepare for trip end (wait if not at front of link)
+        flag_waiting_for_trip_end = 1;
+        if (lk->vehicles.front() == this){
+            end_trip();
+        }
+    } else if (lk->end_node->out_links.empty() && trip_abort == 1){
+        // dead-end: abort trip
+        flag_trip_aborted = 1;
+        route_next_link = nullptr;
+        flag_waiting_for_trip_end = 1;
+        if (lk->vehicles.front() == this){
+            end_trip();
+        }
+    } else {
+        // request link transfer (RUN-path route choice uses this link's RNG stream; the
+        // arrival is staged in this link's buffer, aggregated id-ordered in transfer)
+        route_next_link_choice(lk->end_node->out_links, w->link_rngs[lk->id]);
+        lk->arrived_vehicles.push_back(this);
+    }
+}
+
+inline void Vehicle::update_run_body(World *w, Link *lk, double lk_len, double dt){
+    // drive within the link
+    if (x == 0.0){
+        route_choice_flag_on_link = 0;
+    }
+
+    v = (x_next - x) / dt;
+    x_old = x;
+    x = x_next;
+
+    distance_traveled += x - x_old;
+
+    // at the end of the link
+    if (std::fabs(x - lk_len) < 1e-9){
+        handle_link_end(w, lk);
     }
 }
 
@@ -832,40 +880,7 @@ inline void Vehicle::update(World *w, Vehicle *snap_leader){
     } else if (state == vsWAIT){
         // wait in the vertical queue at the origin node (route pref update is World-level in C++)
     } else if (state == vsRUN){
-        // drive within the link
-        if (x == 0.0){
-            route_choice_flag_on_link = 0;
-        }
-
-        v = (x_next - x) / w->delta_t;
-        x_old = x;
-        x = x_next;
-
-        distance_traveled += x - x_old;
-
-        // at the end of the link
-        if (std::fabs(x - link->length) < 1e-9){
-            if (link->end_node == dest){
-                // prepare for trip end (wait if not at front of link)
-                flag_waiting_for_trip_end = 1;
-                if (link->vehicles.front() == this){
-                    end_trip();
-                }
-            } else if (link->end_node->out_links.empty() && trip_abort == 1){
-                // dead-end: abort trip
-                flag_trip_aborted = 1;
-                route_next_link = nullptr;
-                flag_waiting_for_trip_end = 1;
-                if (link->vehicles.front() == this){
-                    end_trip();
-                }
-            } else {
-                // request link transfer (RUN-path route choice uses this link's RNG stream; the
-                // arrival is staged in this link's buffer, aggregated id-ordered in transfer)
-                route_next_link_choice(link->end_node->out_links, w->link_rngs[link->id]);
-                link->arrived_vehicles.push_back(this);
-            }
-        }
+        update_run_body(w, link, link->length, w->delta_t);
     }
     // vsEND / vsABORT: nothing
 }
@@ -1323,7 +1338,7 @@ struct RouteQueueLater {
     }
 };
 
-void World::route_search_all(const vector<vector<double>> &adj, double infty) {
+void World::route_search_all_prepare(const vector<vector<double>> &adj, double &infty) {
     int nsize = (int)adj.size();
     if (std::fabs(infty) < 1e-9) {
         infty = std::numeric_limits<double>::infinity();
@@ -1343,8 +1358,6 @@ void World::route_search_all(const vector<vector<double>> &adj, double infty) {
         }
     }
     rsa_arc_start[nsize] = rsa_arcs.size();
-    const size_t *arc_start = rsa_arc_start.data();
-    const RouteArc *arcs = rsa_arcs.data();
 
     // Reset dist / next-hop buffers to infty / -1.
     rsa_dist.resize(nsize);
@@ -1353,81 +1366,89 @@ void World::route_search_all(const vector<vector<double>> &adj, double infty) {
         rsa_dist[i].assign(nsize, infty);
         rsa_next[i].assign(nsize, -1);
     }
+}
 
-    // Dijkstra from each source node.
-    // Each source writes only its own rsa_dist[start] / rsa_next[start] rows and the adjacency is read-only here, so the source loop is parallel-safe with a per-thread queue.
-    // The result is independent of thread count.
-    #pragma omp parallel num_threads(resolve_num_threads())
-    {
-        // Every arc pushes at most once and the source adds one entry, so the buffer cannot overflow.
-        vector<RouteQueueEntry> queue(rsa_arcs.size() + 1);
-        RouteQueueEntry *q = queue.data();
-        #pragma omp for schedule(static)
-        for (int start = 0; start < nsize; start++) {
-            double *dstart = rsa_dist[start].data();
-            int *nhstart = rsa_next[start].data();
-            dstart[start] = 0.0;
-            nhstart[start] = start;
+void World::route_search_all_parallel_work(int nsize, double infty) {
+    const size_t *arc_start = rsa_arc_start.data();
+    const RouteArc *arcs = rsa_arcs.data();
+    // Every arc pushes at most once and the source adds one entry, so the buffer cannot overflow.
+    vector<RouteQueueEntry> queue(rsa_arcs.size() + 1);
+    RouteQueueEntry *q = queue.data();
+    #pragma omp for schedule(static)
+    for (int start = 0; start < nsize; start++) {
+        double *dstart = rsa_dist[start].data();
+        int *nhstart = rsa_next[start].data();
+        dstart[start] = 0.0;
+        nhstart[start] = start;
 
-            // q[head..tail) holds the live entries in ascending (distance, node id) order, which is also a valid binary min-heap.
-            // Road networks push in nearly ascending order, so inserting from the tail moves few entries.
-            // When the entries searched and moved exceed their budget of 1024 plus 32 per insertion, the same array continues as a heap for the rest of this source.
-            size_t head = 0;
-            size_t tail = 1;
-            q[0] = {0.0, start};
-            bool sorted = true;
-            long long shift_credit = 1024;
+        // q[head..tail) holds the live entries in ascending (distance, node id) order, which is also a valid binary min-heap.
+        // Road networks push in nearly ascending order, so inserting from the tail moves few entries.
+        // When the entries searched and moved exceed their budget of 1024 plus 32 per insertion, the same array continues as a heap for the rest of this source.
+        size_t head = 0;
+        size_t tail = 1;
+        q[0] = {0.0, start};
+        bool sorted = true;
+        long long shift_credit = 1024;
 
-            while (head < tail) {
-                RouteQueueEntry top;
-                if (sorted) {
-                    top = q[head++];
-                } else {
-                    std::pop_heap(q + head, q + tail, RouteQueueLater());
-                    top = q[--tail];
-                    // A push needs a strict improvement, so only the newest entry of a node matches dstart.
-                    if (top.d > dstart[top.node]) continue;
-                }
-                int current = top.node;
-                double dcur = top.d;
-                int hop = nhstart[current];
+        while (head < tail) {
+            RouteQueueEntry top;
+            if (sorted) {
+                top = q[head++];
+            } else {
+                std::pop_heap(q + head, q + tail, RouteQueueLater());
+                top = q[--tail];
+                // A push needs a strict improvement, so only the newest entry of a node matches dstart.
+                if (top.d > dstart[top.node]) continue;
+            }
+            int current = top.node;
+            double dcur = top.d;
+            int hop = nhstart[current];
 
-                // Explore neighbors via the flat adjacency
-                for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
-                    int next = arcs[e].to;
-                    double new_dist = dcur + arcs[e].weight;
-                    double old_dist = dstart[next];
-                    if (new_dist < old_dist) {
-                        dstart[next] = new_dist;
-                        // Update next hop
-                        nhstart[next] = (current == start) ? next : hop;
-                        RouteQueueEntry entry{new_dist, next};
-                        if (sorted) {
-                            // Distances pop in ascending order, so a settled node cannot improve and a node reached earlier is still in the array.
-                            // Its entry is replaced, which keeps one entry per node in the array.
-                            size_t i;
-                            if (old_dist == infty) {
-                                i = tail++;
-                            } else {
-                                i = tail - 1;
-                                while (q[i].node != next) i--;
-                            }
-                            while (i > head && route_queue_less(entry, q[i - 1])) {
-                                q[i] = q[i - 1];
-                                i--;
-                            }
-                            q[i] = entry;
-                            // tail - 1 - i counts the entries searched and the entries moved.
-                            shift_credit += 32 - (long long)(tail - 1 - i);
-                            if (shift_credit < 0) sorted = false;
+            // Explore neighbors via the flat adjacency
+            for (size_t e = arc_start[current]; e < arc_start[current + 1]; e++) {
+                int next = arcs[e].to;
+                double new_dist = dcur + arcs[e].weight;
+                double old_dist = dstart[next];
+                if (new_dist < old_dist) {
+                    dstart[next] = new_dist;
+                    // Update next hop
+                    nhstart[next] = (current == start) ? next : hop;
+                    RouteQueueEntry entry{new_dist, next};
+                    if (sorted) {
+                        // Distances pop in ascending order, so a settled node cannot improve and a node reached earlier is still in the array.
+                        // Its entry is replaced, which keeps one entry per node in the array.
+                        size_t i;
+                        if (old_dist == infty) {
+                            i = tail++;
                         } else {
-                            q[tail++] = entry;
-                            std::push_heap(q + head, q + tail, RouteQueueLater());
+                            i = tail - 1;
+                            while (q[i].node != next) i--;
                         }
+                        while (i > head && route_queue_less(entry, q[i - 1])) {
+                            q[i] = q[i - 1];
+                            i--;
+                        }
+                        q[i] = entry;
+                        // tail - 1 - i counts the entries searched and the entries moved.
+                        shift_credit += 32 - (long long)(tail - 1 - i);
+                        if (shift_credit < 0) sorted = false;
+                    } else {
+                        q[tail++] = entry;
+                        std::push_heap(q + head, q + tail, RouteQueueLater());
                     }
                 }
             }
         }
+    }
+}
+
+void World::route_search_all(const vector<vector<double>> &adj, double infty) {
+    int nsize = (int)adj.size();
+    route_search_all_prepare(adj, infty);
+    int nth = resolve_num_threads();
+    #pragma omp parallel if(nth > 1) num_threads(nth)
+    {
+        route_search_all_parallel_work(nsize, infty);
     }
 }
 
@@ -1527,18 +1548,10 @@ World::enumerate_k_random_routes_cpp(int k, unsigned int seed){
     return dict_routes;
 }
 
-void World::duo_update_preference(double weight){
-    // Per-destination: route_preference[k] and route_pref_active[k] are exclusive to dest k and route_next is read-only here.
-    // So the destination loop is parallel-safe and independent of thread count.
+void World::duo_update_preference_parallel_work(double weight, const vector<const int *> &start_rows, const vector<int> &end_ids){
     int nnodes = (int)nodes.size();
     int nlinks = (int)links.size();
-    vector<const int *> start_rows(nlinks);
-    vector<int> end_ids(nlinks);
-    for (int l = 0; l < nlinks; l++){
-        start_rows[l] = route_next[links[l]->start_node->id].data();
-        end_ids[l] = links[l]->end_node->id;
-    }
-    #pragma omp parallel for schedule(static) num_threads(resolve_num_threads())
+    #pragma omp for schedule(static)
     for (int k = 0; k < nnodes; k++){
         auto &pref = route_preference[k];
 
@@ -1561,6 +1574,21 @@ void World::duo_update_preference(double weight){
         }
         // A reinforced on-path link makes route_preference[k] strictly positive.
         if (reinforced) route_pref_active[k] = 1;
+    }
+}
+
+void World::duo_update_preference(double weight){
+    int nlinks = (int)links.size();
+    vector<const int *> start_rows(nlinks);
+    vector<int> end_ids(nlinks);
+    for (int l = 0; l < nlinks; l++){
+        start_rows[l] = route_next[links[l]->start_node->id].data();
+        end_ids[l] = links[l]->end_node->id;
+    }
+    int nth = resolve_num_threads();
+    #pragma omp parallel if(nth > 1) num_threads(nth)
+    {
+        duo_update_preference_parallel_work(weight, start_rows, end_ids);
     }
 }
 
@@ -1704,164 +1732,225 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
         }
     }
 
-    for (timestep = start_ts; timestep < end_ts; timestep++){
-        time = timestep*delta_t;
+    const int nlinks = (int)links.size();
+    const int nnodes = (int)nodes.size();
+    const int nthreads = resolve_num_threads();
+    const double dt = delta_t;
+    const double dn = delta_n;
+    const bool log_mode = vehicle_log_mode;
+    const bool state_overridden = vehicle_state_overridden;
 
-        // Progress header and initial line at t=0 (same as Python's exec_simulation)
-        if (print_mode == 1 && timestep == 0){
-            (*writer) << "      time| # of vehicles| ave speed| computation time" << endl;
-            print_progress_line(time);
-        }
+    // Exceptions thrown by route_next_link_choice (specified_route) are captured per stage
+    // (smallest entity id wins, for determinism) and rethrown after the parallel region.
+    std::exception_ptr gen_exc; int gen_exc_id = INT_MAX;
+    std::exception_ptr run_exc; int run_exc_id = INT_MAX;
 
-        int nlinks = (int)links.size();
-        int nnodes = (int)nodes.size();
+    // Shared scratch for route_search_all / duo_update_preference across timesteps inside the single parallel region.
+    double rsa_infty = 0.0;
+    vector<const int *> duo_start_rows;
+    vector<int> duo_end_ids;
 
-        // All entity-exclusive timestep stages run inside a single parallel region to keep the
-        // OpenMP setup/barrier overhead low (one region per timestep instead of one per stage;
-        // this keeps the 1-thread path lean). Each `omp for` has an implicit barrier, so the
-        // stage order (update -> generate -> transfer -> RUN -> WAIT) and its data dependencies
-        // are preserved. The serial transfer runs in an `omp single`. Exceptions thrown by
-        // route_next_link_choice (specified_route) are captured per stage (smallest entity id
-        // wins, for determinism) and rethrown after the region, since an exception must never
-        // cross the OpenMP boundary.
-        std::exception_ptr gen_exc; int gen_exc_id = INT_MAX;
-        std::exception_ptr run_exc; int run_exc_id = INT_MAX;
-        #pragma omp parallel num_threads(resolve_num_threads())
-        {
-        // Link updates (per-link): Link::update() touches only its own time-indexed arrays
-        // and capacities, so it is entity-exclusive and independent of thread count.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nlinks; i++){
-            links[i]->update();
-        }
-
-        // Node generate + signal + capacity (per-node): a node's out_links are its exclusive
-        // property (a link has a single start_node), and generate() uses this node's RNG
-        // stream; signal/capacity touch only this node.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nnodes; i++){
-            Node *nd = nodes[i];
-            try {
-                nd->generate();
-            } catch (...) {
-                #pragma omp critical (aos_exc)
-                { if (nd->id < gen_exc_id){ gen_exc_id = nd->id; gen_exc = std::current_exception(); } }
-            }
-            nd->signal_update();
-            nd->flow_capacity_update();
-        }
-
-        // Node transfer: serial. Serial id-ordered node processing has a sequential visibility
-        // semantics (a node's acceptance decisions are seen by later nodes through the shared
-        // out-link queues), matching Python; parallelizing it would break bit identity.
+    // Single parallel region spanning the entire timestep loop eliminates per-step fork/join overhead.
+    // When nthreads <= 1, if(nthreads > 1) bypasses OpenMP runtime overhead completely.
+    #pragma omp parallel if(nthreads > 1) num_threads(nthreads)
+    {
         #pragma omp single
         {
-            for (auto nd : nodes){
-                nd->transfer();
+            timestep = (size_t)start_ts;
+            time = (double)start_ts * dt;
+            // Progress header and initial line at t=0 (same as Python's exec_simulation)
+            if (print_mode == 1 && start_ts == 0){
+                (*writer) << "      time| # of vehicles| ave speed| computation time" << endl;
+                print_progress_line(time);
             }
         }
 
-        // Car-following pass (per-link): an independent sweep that computes each running
-        // vehicle's x_next (Vehicle::car_follow_newell) before any movement, matching uxsim.py's
-        // separate carfollow loop. Because no vehicle has moved yet, each leader is read at its
-        // pre-move position, so the result is independent of intra-link order and thread count.
-        // A vehicle is on exactly one link, and its leader is on the same link, so per-link is
-        // exclusive. A separate omp for (barrier before the RUN pass) guarantees every x_next is
-        // computed before the RUN pass starts applying movement.
-        #pragma omp for schedule(static)
-        for (int li = 0; li < nlinks; li++){
-            Link *lk = links[li];
-            Vehicle **queue = lk->vehicles.begin();
-            int n = (int)lk->vehicles.size();
-            for (int i = 0; i < n; i++){
-                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
-                queue[i]->car_follow_newell(this);
+        for (int ts = start_ts; ts < end_ts; ts++){
+            // Link updates (per-link): Link::update() touches only its own time-indexed arrays
+            // and capacities, so it is entity-exclusive and independent of thread count.
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nlinks; i++){
+                links[i]->update();
             }
-        }
 
-        // RUN update pass (per-link): a front-to-back sweep over each link's queue that calls Vehicle::update() (RUN branch: apply x_next, log, handle trip end / transfer).
-        // Parallel per-link: each link touches only its own queue, its own vehicles' state and logs, its own curves/traveltime events/arrived buffers, its own per-link stat sums and RNG stream; the result is independent of thread count.
-        // Only Node::generate and Node::transfer push to a link's queue, so during this pass end_trip() only advances the queue's front and the slots from `queue` on keep the queue as it was at the start of the pass.
-        // snap_leader is the pre-pass queue-position leader (lower index = ahead), forwarded so log_data reproduces the id-ordered spacing read.
-        // route_next_link_choice may throw (specified_route); capture and rethrow the smallest-link-id exception after the region.
-        #pragma omp for schedule(static)
-        for (int li = 0; li < nlinks; li++){
-          Link *lk = links[li];
-          try {
-            Vehicle **queue = lk->vehicles.begin();
-            int lanes = lk->number_of_lanes;
-            int n = (int)lk->vehicles.size();
-            for (int i = 0; i < n; i++){
-                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
-                Vehicle *veh = queue[i];
-                Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
-                veh->update(this, snap_leader);
+            // Node generate + signal + capacity (per-node): a node's out_links are its exclusive
+            // property (a link has a single start_node), and generate() uses this node's RNG
+            // stream; signal/capacity touch only this node.
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nnodes; i++){
+                Node *nd = nodes[i];
+                try {
+                    nd->generate();
+                } catch (...) {
+                    #pragma omp critical (aos_exc)
+                    { if (nd->id < gen_exc_id){ gen_exc_id = nd->id; gen_exc = std::current_exception(); } }
+                }
+                nd->signal_update();
+                nd->flow_capacity_update();
             }
-          } catch (...) {
-            #pragma omp critical (aos_exc)
-            { if (lk->id < run_exc_id){ run_exc_id = lk->id; run_exc = std::current_exception(); } }
-          }
-        }
 
-        // WAIT system pass (per-node): vehicles still in a generation_queue (those not
-        // generated this step) get update() -> log_data() (WAIT branch). A queued vehicle's
-        // origin is this node, so its WAIT stat sample (node_stat_count[orig->id]) and per-vehicle
-        // log are exclusive to this node; the pass is thread-count independent. Vehicles departing
-        // this step are logged as HOME below and enter the queue only afterwards, so no
-        // double-logging.
-        // Without logging, update() of a WAIT vehicle only adds 1.0 to a sample count.
-        // The counts hold integers and are only read as a sum, so adding the queue size to this node's count gives the same sum.
-        #pragma omp for schedule(static)
-        for (int i = 0; i < nnodes; i++){
-            Node *nd = nodes[i];
-            if (vehicle_log_mode || vehicle_state_overridden){
-                for (auto veh : nd->generation_queue){
+            // Node transfer: serial. Serial id-ordered node processing has a sequential visibility
+            // semantics (a node's acceptance decisions are seen by later nodes through the shared
+            // out-link queues), matching Python; parallelizing it would break bit identity.
+            #pragma omp single
+            {
+                for (auto nd : nodes){
+                    nd->transfer();
+                }
+            }
+
+            // Fused per-link Car-following + RUN update pass:
+            // Both passes are strictly per-link exclusive. Running car_follow_newell over a link's
+            // queue immediately before its RUN update keeps the link's vehicles hot in L1/L2 cache
+            // and removes a full-network barrier while preserving exact two-pass semantics and
+            // bit-identical results. schedule(static) preserves per-thread cache affinity across
+            // timesteps; nowait avoids a barrier before the disjoint WAIT pass.
+            #pragma omp for schedule(static) nowait
+            for (int li = 0; li < nlinks; li++){
+                Link *lk = links[li];
+                int n = (int)lk->vehicles.size();
+                if (n == 0) continue;
+
+                Vehicle **queue = lk->vehicles.begin();
+                const double vmax_dt = lk->vmax * dt;
+                const double gap_offset = lk->delta_per_lane * dn;
+                const double lk_len = lk->length;
+
+                for (int i = 0; i < n; i++){
+                    if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                    queue[i]->car_follow_newell_link(vmax_dt, gap_offset, lk_len);
+                }
+
+                try {
+                    const int lanes = lk->number_of_lanes;
+                    if (!state_overridden){
+                        const double lk_vmax = lk->vmax;
+                        double sum_v = lk->ave_v_sum;
+                        double sum_vr = lk->ave_vratio_sum;
+                        if (log_mode){
+                            for (int i = 0; i < n; i++){
+                                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                                Vehicle *veh = queue[i];
+                                Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
+                                sum_v += veh->v;
+                                sum_vr += veh->v / lk_vmax;
+                                veh->log_append(snap_leader);
+                                veh->update_run_body(this, lk, lk_len, dt);
+                            }
+                        } else {
+                            for (int i = 0; i < n; i++){
+                                if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                                Vehicle *veh = queue[i];
+                                sum_v += veh->v;
+                                sum_vr += veh->v / lk_vmax;
+                                veh->update_run_body(this, lk, lk_len, dt);
+                            }
+                        }
+                        lk->ave_v_sum = sum_v;
+                        lk->ave_vratio_sum = sum_vr;
+                        lk->stat_count += (double)n;
+                    } else {
+                        for (int i = 0; i < n; i++){
+                            if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                            Vehicle *veh = queue[i];
+                            Vehicle *snap_leader = (i - lanes >= 0) ? queue[i - lanes] : nullptr;
+                            veh->update(this, snap_leader);
+                        }
+                    }
+                } catch (...) {
+                    #pragma omp critical (aos_exc)
+                    { if (lk->id < run_exc_id){ run_exc_id = lk->id; run_exc = std::current_exception(); } }
+                }
+            }
+
+            // WAIT system pass (per-node): completely disjoint from the RUN pass above (touches
+            // only waiting vehicles in generation_queue and node_stat_count).
+            #pragma omp for schedule(static)
+            for (int i = 0; i < nnodes; i++){
+                Node *nd = nodes[i];
+                if (!state_overridden){
+                    size_t qsz = nd->generation_queue.size();
+                    if (qsz > 0){
+                        node_stat_count[i] += (double)qsz;
+                        if (log_mode){
+                            for (auto veh : nd->generation_queue){
+                                veh->log_last_ts = ts;
+                                veh->log_wait_count++;
+                                veh->log_size++;
+                            }
+                        }
+                    }
+                } else {
+                    for (auto veh : nd->generation_queue){
+                        veh->update(this);
+                    }
+                }
+            }
+
+            // Exit the parallel region deterministically if any stage threw an exception this step.
+            if (gen_exc || run_exc) break;
+
+            // HOME departure pass (serial) + route search / progress + advance timestep for next iteration.
+            const bool do_route_search = (timestep_for_route_update > 0 && ((size_t)ts % timestep_for_route_update == 0));
+            const bool do_duo = route_choice_update_gradual || do_route_search;
+            const bool do_progress = (print_mode == 1 && show_progress == 1 && show_progress_deltat_timestep > 0 && ts > 0 && ((size_t)ts % show_progress_deltat_timestep == 0));
+
+            #pragma omp single
+            {
+                for (auto veh : departure_buckets[ts]){
                     veh->update(this);
                 }
-            } else {
-                node_stat_count[i] += (double)nd->generation_queue.size();
+                if (do_route_search){
+                    update_adj_time_matrix();
+                    rsa_infty = 0.0;
+                    route_search_all_prepare(adj_mat_time, rsa_infty);
+                } else if (!do_duo){
+                    if (do_progress) print_progress_line(time);
+                    if (ts + 1 < end_ts){
+                        timestep = (size_t)(ts + 1);
+                        time = (double)(ts + 1) * dt;
+                    }
+                }
+            }
+
+            if (do_route_search){
+                route_search_all_parallel_work(nnodes, rsa_infty);
+                #pragma omp single
+                {
+                    route_dist_record[ts] = std::move(rsa_dist);
+                    route_next.swap(rsa_next);
+                }
+            }
+
+            if (do_duo){
+                #pragma omp single
+                {
+                    duo_start_rows.resize(nlinks);
+                    duo_end_ids.resize(nlinks);
+                    for (int l = 0; l < nlinks; l++){
+                        duo_start_rows[l] = route_next[links[l]->start_node->id].data();
+                        duo_end_ids[l] = links[l]->end_node->id;
+                    }
+                }
+                double w_duo = route_choice_update_gradual ? (duo_update_weight * (dt / duo_update_time)) : duo_update_weight;
+                duo_update_preference_parallel_work(w_duo, duo_start_rows, duo_end_ids);
+                #pragma omp single
+                {
+                    if (do_progress) print_progress_line(time);
+                    if (ts + 1 < end_ts){
+                        timestep = (size_t)(ts + 1);
+                        time = (double)(ts + 1) * dt;
+                    }
+                }
             }
         }
-        } // end omp parallel region
-        // Rethrow the deterministic (smallest-id) captured exception, if any.
-        if (gen_exc) std::rethrow_exception(gen_exc);
-        if (run_exc) std::rethrow_exception(run_exc);
+    } // end omp parallel region
 
-        // HOME departure pass (serial): vehicles whose departure timestep is now get update()
-        // -> log_data() (HOME entry) and the HOME branch transitions them to WAIT and appends
-        // them to their origin generation_queue (id ascending, since `vehicles` is in id order).
-        // Run after the WAIT pass so a vehicle departing this step is not logged twice.
-        for (auto veh : departure_buckets[timestep]){
-            veh->update(this);
-        }
+    // Rethrow the deterministic (smallest-id) captured exception, if any.
+    if (gen_exc) std::rethrow_exception(gen_exc);
+    if (run_exc) std::rethrow_exception(run_exc);
 
-        // route choice update
-        if (route_choice_update_gradual){
-            // Gradual mode: route_search at DELTAT_ROUTE intervals, DUO_update every step
-            if (timestep_for_route_update > 0 && timestep % timestep_for_route_update == 0){
-                update_adj_time_matrix();
-                route_search_all(adj_mat_time, 0.0);
-                route_dist_record[timestep] = std::move(rsa_dist);
-                route_next.swap(rsa_next);
-            }
-            // DUO update every step with scaled weight
-            route_choice_duo_gradual();
-        } else {
-            // Normal mode: both route_search and DUO_update at DELTAT_ROUTE intervals
-            if (timestep_for_route_update > 0 && timestep % timestep_for_route_update == 0){
-                update_adj_time_matrix();
-                route_search_all(adj_mat_time, 0.0);
-                route_dist_record[timestep] = std::move(rsa_dist);
-                route_next.swap(rsa_next);
-                route_choice_duo();
-            }
-        }
-
-        // Print progress at show_progress_deltat intervals (same as Python's exec_simulation)
-        if (print_mode == 1 && show_progress == 1 && show_progress_deltat_timestep > 0 && timestep > 0 && timestep % show_progress_deltat_timestep == 0){
-            print_progress_line(time);
-        }
-    }
+    timestep = (size_t)end_ts;
 
     // Final progress line when the simulation reaches its end (same as Python's exec_simulation)
     if (print_mode == 1 && show_progress == 1 && timestep >= total_timesteps){
