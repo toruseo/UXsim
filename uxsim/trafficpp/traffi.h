@@ -310,10 +310,17 @@ struct alignas(64) Vehicle {
     int state; // VehicleState enum: 0=home, 1=wait, 2=run, 3=end, 4=abort
     int id;
 
-    // Touched when the vehicle changes links.
+    // Keep the fields used by each RUN log entry and the buffer cursor on the second cache line.
     World *w;
-    double move_remain;
     int lane;
+    int log_last_ts;
+    size_t log_size;  // total number of log entries (HOME + WAIT + RUN + END/ABORT)
+    int log_run_start;   // log index of the first RUN entry (-1 if no RUN entry recorded yet)
+    int log_last_link_id; // last link id seen by log_append (initialized to -999)
+    VehicleLogBuffer log_run;
+
+    // Touched when the vehicle changes links.
+    double move_remain;
     int flag_waiting_for_trip_end;
     Vehicle *follower;
     Node *dest;
@@ -348,18 +355,12 @@ struct alignas(64) Vehicle {
     vector<bool> _traveled_nodes;       // _traveled_nodes[node_id] = true if visited
     int _traveled_link_count;           // number of distinct links traveled (for specified_route)
 
-    // Logging: only RUN entries are stored in log_run (HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters below).
-    VehicleLogBuffer log_run;
-    size_t log_size;  // total number of log entries (HOME + WAIT + RUN + END/ABORT)
-
-    // log_t / log_state (and non-RUN -1 entries) are fully reconstructible from these scalars.
+    // Only RUN entries are stored in log_run. The counters reconstruct the remaining entries.
     // The log structure is always HOME x1, WAIT x log_wait_count, RUN x r, [END|ABORT] x log_end_count, with one entry per timestep after departure; the only exception is trip end (the update() path records the END entry in the same timestep as the immediately preceding RUN entry, so log_last_ts may duplicate the previous timestep).
     int log_first_ts;
-    int log_last_ts;
     int log_wait_count;
+    int log_wait_start = -1;  // First uncounted WAIT step in the current main_loop call.
     int log_end_count;   // single END/ABORT entry at tail, recorded by end_trip()
-    int log_run_start;   // log index of the first RUN entry (-1 if no RUN entry recorded yet)
-    int log_last_link_id; // last link id seen by log_append (initialized to -999)
     // Link-entry transitions recorded at log_append time as (log_index, link_id) pairs.
     // Eliminates full log scans in build_enter_log_data, flat ltl export, and dta_get_traveled_route.
     vector<pair<int, int>> log_link_transitions;
@@ -396,6 +397,7 @@ struct alignas(64) Vehicle {
     void record_travel_time(Link *link, double t);
     void log_data(World *w, Vehicle *snap_leader);
     void log_append(Vehicle *snap_leader);
+    void log_wait_until(int end_ts);
 
     // Reconstruct log_t / log_state entry i from the scalar counters above.
     double log_t_at(size_t i) const;

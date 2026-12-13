@@ -9176,6 +9176,27 @@ def test_vehicle_dest_posthoc_assignment():
     assert [l.name for l in route] == ['AB', 'BD']
 
 
+def test_wait_log_across_simulation_chunks():
+    """Count only logged WAIT steps, including those before departure within a chunk."""
+    W = World(cpp=True, deltan=1, tmax=60, print_mode=0, random_seed=0)
+    W.addNode('A', 0, 0)
+    W.addNode('B', 1, 0)
+    link = W.addLink('AB', 'A', 'B', length=1000, capacity_in=0)
+    veh = W.addVehicle('A', 'B', 0)._cpp_vehicle
+
+    W.exec_simulation(duration_t2=4)
+    assert veh.log_state == [0, 1, 1, 1]
+    W._cpp_world.vehicle_log_mode = False
+    W.exec_simulation(duration_t2=4)
+    assert veh.log_size == 4
+
+    W._cpp_world.vehicle_log_mode = True
+    link.capacity_in = 0.25
+    W.exec_simulation(duration_t2=6)
+    assert veh.log_state == [0] + [1] * 6 + [2] * 3
+    assert veh.log_x == [-1.0] * 7 + [0.0, 20.0, 40.0]
+
+
 def test_average_speed_without_vehicle_logging():
     """analyzer.average_speed does not depend on vehicle logging and matches Python mode (toruseo/UXsim#351).
 
