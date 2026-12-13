@@ -1454,6 +1454,13 @@ class CppWorld:
 
     def _build_vehicles_enter_log(self):
         """Reconstruct each link's vehicles_enter_log from C++ bulk data."""
+        if hasattr(self._cpp_world, '_build_enter_logs'):
+            logs = self._cpp_world._build_enter_logs(len(self.LINKS), self._veh_by_index)
+            for link, log in zip(self.LINKS, logs):
+                link.vehicles_enter_log = log
+            return
+
+        # Compatibility with older C++ builds.
         for link in self.LINKS:
             link.vehicles_enter_log = {}
         try:

@@ -255,11 +255,11 @@ struct VehicleLogEntry {
 };
 
 // Chunked append-only storage for RUN-state vehicle log entries.
-// Allocates 8 KB chunks (256 x 32 B) on demand so vehicles pay no upfront reserve and never reallocate/copy.
+// Allocate on demand so short trips leave less unused space in the last chunk.
 class VehicleLogBuffer {
 public:
-    static constexpr size_t CHUNK_SHIFT = 8;
-    static constexpr size_t CHUNK_SIZE = 1u << CHUNK_SHIFT; // 256 entries = 8192 B
+    static constexpr size_t CHUNK_SHIFT = 6;
+    static constexpr size_t CHUNK_SIZE = 1u << CHUNK_SHIFT; // 64 entries = 2048 B
     static constexpr size_t CHUNK_MASK = CHUNK_SIZE - 1;
 
     VehicleLogBuffer() = default;
