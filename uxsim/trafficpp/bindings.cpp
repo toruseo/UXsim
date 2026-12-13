@@ -649,6 +649,21 @@ NB_MODULE(uxsim_cpp, m) {
              },
              nb::arg("vehicle_index"), nb::arg("int_time") = false,
              "Build full log dict (with home prepend) for a single vehicle by index.")
+        .def("_build_enter_logs", [](const World &w, size_t n_links, nb::sequence vehicles) {
+                 std::vector<nb::dict> logs(n_links);
+                 // Keep vehicle order so simultaneous entries retain the last vehicle at that time.
+                 for (size_t i = 0; i < w.vehicles.size(); i++) {
+                     const Vehicle *v = w.vehicles[i];
+                     if (v->log_link_transitions.empty()) continue;
+                     nb::object vehicle = vehicles[i];
+                     for (auto [index, lid] : v->log_link_transitions) {
+                         if (lid >= 0 && (size_t)lid < n_links) {
+                             logs[lid][nb::float_(v->log_t_at(index))] = vehicle;
+                         }
+                     }
+                 }
+                 return logs;
+             })
         .def("build_enter_log_data", [](const World &w) -> nb::dict {
                  auto entries = w.build_enter_log_data();
                  size_t n = entries.size();

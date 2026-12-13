@@ -150,6 +150,7 @@ void Node::generate(){
         // Accept vehicle
         generation_queue.pop_front();
 
+        if (veh->log_wait_start >= 0) veh->log_wait_until((int)w->timestep);
         veh->state = vsRUN;
         // Structural parity with Python: a generated vehicle enters VEHICLES_RUNNING.
         w->vehicles_running[veh->id] = veh;
@@ -806,8 +807,8 @@ Vehicle::Vehicle(
       state(vsHOME),
       id(w->vehicle_id),
       w(w),
-      move_remain(0.0),
       lane(0),
+      move_remain(0.0),
       flag_waiting_for_trip_end(0),
       follower(nullptr),
       dest(dest_node),
@@ -1080,8 +1081,8 @@ void Vehicle::route_next_link_choice(const vector<Link*>& linkset, std::mt19937 
         }
     }
 
-    // Filter out links leading to already-traveled nodes (no_cyclic_routing)
-    if (w->no_cyclic_routing){
+    // No nodes have been visited before the vehicle enters its first link.
+    if (w->no_cyclic_routing && _traveled_link_count > 0){
         auto &filtered = tls_route_filtered;
         filtered.clear();
         for (auto ln : *current){
@@ -1091,8 +1092,7 @@ void Vehicle::route_next_link_choice(const vector<Link*>& linkset, std::mt19937 
             }
         }
         if (!filtered.empty()){
-            tls_route_outlinks.swap(filtered);
-            current = &tls_route_outlinks;
+            current = &filtered;
         }
     }
 
@@ -1144,11 +1144,20 @@ void Vehicle::record_travel_time(Link *link, double t){
     arrival_time_link = t;
 }
 
+// WAIT entries contain only placeholders, so count the whole interval before the first RUN entry.
+inline void Vehicle::log_wait_until(int end_ts){
+    int count = end_ts - log_wait_start;
+    log_wait_count += count;
+    log_size += count;
+    if (count > 0) log_last_ts = end_ts - 1;
+    log_wait_start = -1;
+}
+
 /**
  * @brief Append one entry to the vehicle log.
  * Only RUN entries are stored in the chunked log_run buffer; HOME/WAIT/END/ABORT entries are all -1 and reconstructed from the scalar counters.
  */
-void Vehicle::log_append(Vehicle *snap_leader){
+inline void Vehicle::log_append(Vehicle *snap_leader){
     if (log_size == 0) log_first_ts = (int)w->timestep;
     log_last_ts = (int)w->timestep;
     if (state == vsRUN){
@@ -1760,6 +1769,7 @@ void World::duo_build_transpose_parallel_work(){
     int *rn_T = duo_route_next_T.data();
     const int *l_start = duo_link_start_ids.data();
     const int *l_end = duo_link_end_ids.data();
+    vector<int> on_path(nlinks);
     #pragma omp for schedule(static)
     for (int bk = 0; bk < nblocks; bk++){
         int k0 = bk * TILE;
@@ -1775,13 +1785,13 @@ void World::duo_build_transpose_parallel_work(){
         }
         for (int k = k0; k < k1; k++){
             const int *rn_col = rn_T + (size_t)k * (size_t)nnodes;
-            auto &opl = duo_on_path_links[k];
-            opl.clear();
+            // Compact matching link IDs in order without a branch for each link.
+            int count = 0;
             for (int lid = 0; lid < nlinks; lid++){
-                if (rn_col[l_start[lid]] == l_end[lid]){
-                    opl.push_back(lid);
-                }
+                on_path[count] = lid;
+                count += (rn_col[l_start[lid]] == l_end[lid]);
             }
+            duo_on_path_links[k].assign(on_path.begin(), on_path.begin() + count);
         }
     }
 }
@@ -1974,6 +1984,14 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
     const double dn = delta_n;
     const bool log_mode = vehicle_log_mode;
     const bool state_overridden = vehicle_state_overridden;
+    const bool batch_wait_logs = log_mode && !state_overridden;
+
+    // Start a new interval at each call because Python can toggle logging between calls.
+    if (batch_wait_logs){
+        for (auto nd : nodes){
+            for (auto veh : nd->generation_queue) veh->log_wait_start = start_ts;
+        }
+    }
 
     // Exceptions thrown by route_next_link_choice (specified_route) are captured per stage
     // (smallest entity id wins, for determinism) and rethrown after the parallel region.
@@ -2053,6 +2071,7 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
 
                 for (int i = 0; i < n; i++){
                     if (i + QUEUE_PREFETCH_AHEAD < n) UXSIM_PREFETCH(queue[i + QUEUE_PREFETCH_AHEAD]);
+                    if (log_mode) UXSIM_PREFETCH(&queue[i]->log_run);
                     queue[i]->car_follow_newell_link(vmax_dt, gap_offset, lk_len);
                 }
 
@@ -2105,16 +2124,7 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
                 Node *nd = nodes[i];
                 if (!state_overridden){
                     size_t qsz = nd->generation_queue.size();
-                    if (qsz > 0){
-                        node_stat_count[i] += (double)qsz;
-                        if (log_mode){
-                            for (auto veh : nd->generation_queue){
-                                veh->log_last_ts = ts;
-                                veh->log_wait_count++;
-                                veh->log_size++;
-                            }
-                        }
-                    }
+                    if (qsz > 0) node_stat_count[i] += (double)qsz;
                 } else {
                     for (auto veh : nd->generation_queue){
                         veh->update(this);
@@ -2132,8 +2142,18 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
 
             #pragma omp single
             {
+                // Python can inspect logs while writing progress output.
+                if (batch_wait_logs && do_progress){
+                    for (auto nd : nodes){
+                        for (auto veh : nd->generation_queue){
+                            veh->log_wait_until(ts + 1);
+                            veh->log_wait_start = ts + 1;
+                        }
+                    }
+                }
                 for (auto veh : departure_buckets[ts]){
                     veh->update(this);
+                    if (batch_wait_logs) veh->log_wait_start = ts + 1;
                 }
                 if (do_route_search){
                     update_adj_time_matrix();
@@ -2181,6 +2201,13 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
             }
         }
     } // end omp parallel region
+
+    // Include the last WAIT step even when a route choice exception interrupted the call.
+    if (batch_wait_logs){
+        for (auto nd : nodes){
+            for (auto veh : nd->generation_queue) veh->log_wait_until((int)timestep + 1);
+        }
+    }
 
     // Rethrow the deterministic (smallest-id) captured exception, if any.
     if (gen_exc) std::rethrow_exception(gen_exc);

@@ -7943,8 +7943,7 @@ def test_coverage_link_auto_rename():
 
 
 def test_coverage_vehicle_logs_and_analysis():
-    """Access vehicle log data and analyzer through public API.
-    Internally triggers build_all_vehicle_logs_flat_compact, build_enter_log_data, etc."""
+    """Access vehicle log data and analyzer through the public API."""
     W = World(cpp=True, deltan=5, tmax=300, print_mode=0, save_mode=0, show_mode=0, random_seed=42)
     W.addNode("orig", 0, 0)
     W.addNode("deadend", 1, 0)
@@ -7977,7 +7976,7 @@ def test_coverage_vehicle_logs_and_analysis():
         _ = veh.departure_time
         _ = veh.travel_time
 
-    # Access vehicles_enter_log through link (triggers build_enter_log_data internally)
+    # Access vehicles_enter_log through the link.
     assert isinstance(link_ok.vehicles_enter_log, dict)
 
     # Verify abort and end states
@@ -9174,6 +9173,45 @@ def test_vehicle_dest_posthoc_assignment():
     assert veh.state == 'end'
     route, ts = veh.traveled_route()
     assert [l.name for l in route] == ['AB', 'BD']
+
+
+def test_simultaneous_link_entries_across_log_chunks():
+    """Keep all raw entries and the last vehicle per timestamp in each link's dictionary."""
+    W = World(cpp=True, deltan=1, reaction_time=0.75, tmax=180, print_mode=0, random_seed=0)
+    W.addNode('A', 0, 0)
+    W.addNode('B', 1, 0)
+    W.addNode('C', 2, 0)
+    ab = W.addLink('AB', 'A', 'B', length=2000, number_of_lanes=2, capacity_in=4)
+    bc = W.addLink('BC', 'B', 'C', length=400, number_of_lanes=2, capacity_in=4)
+    first, second, third = [W.addVehicle('A', 'C', t) for t in (0, 0, 10)]
+    W.exec_simulation()
+
+    assert list(ab.vehicles_enter_log.items()) == [(0.75, second), (10.5, third)]
+    assert list(bc.vehicles_enter_log.items()) == [(101.25, second), (111.0, third)]
+    entries = W._cpp_world.build_enter_log_data()
+    assert entries['vehicle_index'].tolist() == [0, 0, 1, 1, 2, 2]
+    assert np.array_equal(first.log_x[1:135], np.arange(134) * 15)
+
+
+def test_wait_log_across_simulation_chunks():
+    """Count only logged WAIT steps, including those before departure within a chunk."""
+    W = World(cpp=True, deltan=1, tmax=60, print_mode=0, random_seed=0)
+    W.addNode('A', 0, 0)
+    W.addNode('B', 1, 0)
+    link = W.addLink('AB', 'A', 'B', length=1000, capacity_in=0)
+    veh = W.addVehicle('A', 'B', 0)._cpp_vehicle
+
+    W.exec_simulation(duration_t2=4)
+    assert veh.log_state == [0, 1, 1, 1]
+    W._cpp_world.vehicle_log_mode = False
+    W.exec_simulation(duration_t2=4)
+    assert veh.log_size == 4
+
+    W._cpp_world.vehicle_log_mode = True
+    link.capacity_in = 0.25
+    W.exec_simulation(duration_t2=6)
+    assert veh.log_state == [0] + [1] * 6 + [2] * 3
+    assert veh.log_x == [-1.0] * 7 + [0.0, 20.0, 40.0]
 
 
 def test_average_speed_without_vehicle_logging():
