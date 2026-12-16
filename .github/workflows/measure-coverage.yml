@@ -33,9 +33,9 @@ jobs:
       run: |
         pip install osmnx requests pytest-rerunfailures
     - name: Run Python tests with coverage
-      run: pytest -n 4 tests/test_verification_straight_road.py tests/test_verification_route_choice.py tests/test_verification_node.py tests/test_verification_exceptional.py tests/test_verification_sioux_falls.py tests/test_verification_multilane.py tests/test_verification_taxi.py tests/test_verification_dta_solvers.py tests/test_other_functions.py tests/test_optional_functions_python313.py --durations=0 -v --cov=uxsim --cov-report=xml --cov-config=.github/.coveragerc
+      run: pytest -n 4 --dist worksteal tests/test_verification_straight_road.py tests/test_verification_route_choice.py tests/test_verification_node.py tests/test_verification_exceptional.py tests/test_verification_sioux_falls.py tests/test_verification_multilane.py tests/test_verification_taxi.py tests/test_verification_dta_solvers.py tests/test_other_functions.py tests/test_optional_functions_python313.py --durations=0 -v --cov=uxsim --cov-report=xml --cov-config=.github/.coveragerc
     - name: Run C++ mode tests with coverage
-      run: pytest tests/test_cpp_mode.py tests/test_cpp_build.py --reruns 5 -v --cov=uxsim --cov-report=xml --cov-append --cov-config=.github/.coveragerc
+      run: pytest -n 4 --dist worksteal tests/test_cpp_mode.py tests/test_cpp_build.py --reruns 5 -v --cov=uxsim --cov-report=xml --cov-append --cov-config=.github/.coveragerc
     - name: Build C++ with coverage instrumentation
       run: |
         cmake -B build_cov -DCOVERAGE=ON -Dnanobind_DIR=$(python3 -c 'import nanobind; print(nanobind.cmake_dir())')
@@ -45,7 +45,7 @@ jobs:
         # Overwrite the exact file that is imported: the installed one is uxsim_cpp.abi3.so, while this plain CMake build is named uxsim_cpp.cpython-3XX-*.so.
         UXSIM_CPP_SO=$(python3 -c "import importlib.util; print(importlib.util.find_spec('uxsim.uxsim_cpp').origin)")
         cp build_cov/uxsim_cpp*.so "$UXSIM_CPP_SO"
-        python3 -m pytest tests/test_cpp_build.py tests/test_cpp_mode.py --reruns 5 -q
+        python3 -m pytest -n 4 --dist worksteal tests/test_cpp_build.py tests/test_cpp_mode.py --reruns 5 -q
     - name: Collect C++ coverage
       run: |
         lcov --capture --directory build_cov --output-file cpp_coverage.info --ignore-errors source,gcov,empty,mismatch,inconsistent
