@@ -1486,3 +1486,34 @@ def test_estimate_congestion_externality_1link():
     # grid()
 
     assert uxsim.equal_tolerance(average(acts), average(ests), rel_tol=0.333)
+
+
+def test_mfd_to_pandas_has_a_row_per_time_bin():
+    W = World(
+        name="",
+        deltan=5,
+        tmax=1800,
+        print_mode=0, save_mode=0, show_mode=0,
+        random_seed=0
+    )
+    W.addNode("orig", 0, 0)
+    W.addNode("mid", 1, 0)
+    W.addNode("dest", 2, 0)
+    W.addLink("link1", "orig", "mid", length=1000, free_flow_speed=20)
+    W.addLink("link2", "mid", "dest", length=1000, free_flow_speed=20)
+    W.adddemand("orig", "dest", 0, 600, 0.3)
+    W.exec_simulation()
+
+    n_bins = int(W.TMAX/W.EULAR_DT)
+
+    df = W.analyzer.mfd_to_pandas()
+    assert len(df) == n_bins
+    assert list(df["t"]) == [i*W.EULAR_DT for i in range(n_bins)]
+    links = frozenset(W.LINKS)
+    assert list(df["network_k"]) == list(W.K_AREA[links])
+    assert list(df["network_q"]) == list(W.Q_AREA[links])
+    assert df["network_q"].max() > 0
+
+    # a second set of links must not change the number of rows
+    df_sub = W.analyzer.mfd_to_pandas(links=["link1"])
+    assert len(df_sub) == n_bins
