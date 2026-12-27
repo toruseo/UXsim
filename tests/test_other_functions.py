@@ -464,6 +464,40 @@ def test_k_shortest_path_on_t():
     assert routes[0] == ['O2', '2D']
     assert equal_tolerance(costs[0], 200.0)
 
+@pytest.mark.parametrize("on_t", [False, True])
+@pytest.mark.parametrize("k", [1, 3])
+def test_k_shortest_path_stops_at_requested_count(monkeypatch, on_t, k):
+    import networkx as nx
+
+    W = World(print_mode=0, save_mode=0, show_mode=0, tmax=30)
+    for index, name in enumerate(("O", "A", "B", "C", "D")):
+        W.addNode(name, index, 0)
+    for source, target in (("O", "A"), ("O", "B"), ("A", "C"),
+                           ("B", "C"), ("C", "D"), ("A", "D"), ("B", "D")):
+        W.addLink(source + target, source, target, length=20, free_flow_speed=20)
+
+    original_shortest_paths = nx.shortest_simple_paths
+    consumed = 0
+
+    def counted_paths(*args, **kwargs):
+        nonlocal consumed
+        for path in original_shortest_paths(*args, **kwargs):
+            consumed += 1
+            yield path
+
+    monkeypatch.setattr(nx, "shortest_simple_paths", counted_paths)
+    if on_t:
+        routes, costs = enumerate_k_shortest_routes_on_t(
+            W, "O", "D", t=2, k=k, return_cost=True,
+            cost_function=lambda link, t: link.length / link.u + t)
+        assert costs == [6, 6, 9][:k]
+    else:
+        routes, costs = enumerate_k_shortest_routes(W, "O", "D", k=k, return_cost=True)
+        assert costs == [2, 2, 3][:k]
+    assert len(routes) == k
+    assert consumed == k
+
+
 @pytest.mark.flaky(reruns=10)
 def test_shortest_path_costs():
     W = World(
