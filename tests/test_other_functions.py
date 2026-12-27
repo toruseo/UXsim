@@ -1517,3 +1517,30 @@ def test_mfd_to_pandas_has_a_row_per_time_bin():
     # a second set of links must not change the number of rows
     df_sub = W.analyzer.mfd_to_pandas(links=["link1"])
     assert len(df_sub) == n_bins
+
+
+def test_total_distance_traveled_includes_ods_without_completed_trips():
+    W = World(
+        name="",
+        deltan=5,
+        tmax=100,
+        print_mode=0, save_mode=0, show_mode=0,
+        random_seed=0
+    )
+    # one platoon cannot finish its 10 km trip within tmax, the other finishes its 200 m trip
+    W.addNode("orig", 0, 0)
+    W.addNode("dest", 1, 0)
+    W.addLink("long", "orig", "dest", length=10000, free_flow_speed=20)
+    W.addNode("orig2", 0, 1)
+    W.addNode("dest2", 1, 1)
+    W.addLink("short", "orig2", "dest2", length=200, free_flow_speed=20)
+    W.addVehicle("orig", "dest", 0)
+    W.addVehicle("orig2", "dest2", 0)
+    W.exec_simulation()
+
+    # the unfinished platoon is at x = (tmax//DELTAT-1)*DELTAT*u = 19*5*20 = 1900 m at the end
+    df = W.analyzer.od_to_pandas().set_index("orig")
+    assert df.loc["orig", "completed_trips"] == 0
+    assert df.loc["orig", "average_distance_traveled_per_veh"] == 1900
+    assert df.loc["orig2", "average_distance_traveled_per_veh"] == 200
+    assert W.analyzer.total_distance_traveled == 5*1900 + 5*200

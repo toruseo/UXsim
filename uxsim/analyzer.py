@@ -181,8 +181,11 @@ class Analyzer:
             s.od_tt_ave[o,d] = np.average(s.od_tt[o,d])
             s.od_tt_std[o,d] = np.std(s.od_tt[o,d])
             s.od_tt_free[o,d] = dist_time[orig_row[o.id], d.id]
-            s.od_dist_total[o,d] = np.sum(s.od_dist[o,d])
             s.od_dist_min[o,d] = dist_space[orig_row[o.id], d.id]
+
+        #distance traveled covers every OD, including ODs without completed trips
+        for o,d in s.od_dist.keys():
+            s.od_dist_total[o,d] = np.sum(s.od_dist[o,d])
             s.od_dist_ave[o,d] = np.average(s.od_dist[o,d])
             s.od_dist_std[o,d] = np.std(s.od_dist[o,d])
 
