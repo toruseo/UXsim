@@ -508,6 +508,9 @@ struct World {
     size_t departures_scanned = 0;
     vector<Link *> links;
     vector<Node *> nodes;
+    // Node::transfer schedule: nodes grouped by a greedy coloring of the undirected node adjacency, each group in id order.
+    // Two nodes joined by a link share that link's vehicle queue, so they get different colors; the nodes of one color touch disjoint state and run in parallel.
+    vector<vector<Node *>> transfer_color_groups;
     unordered_map<string, Node *> nodes_map;
     unordered_map<string, Link *> links_map;
     unordered_map<string, Vehicle *> vehicles_map;
@@ -675,6 +678,7 @@ struct World {
     void print_simple_results();
     void reset_sim_start_time();
     void print_progress_line(double t_print);
+    void build_transfer_color_groups();
     void main_loop(double duration_t, double end_t);
 
     bool check_simulation_ongoing();

@@ -2062,6 +2062,39 @@ void World::print_progress_line(double t_print){
 // -----------------------------------------------------------------------
 
 /**
+ * @brief Group the nodes for the Node::transfer stage by a greedy coloring of the undirected node adjacency.
+ *
+ * Node::transfer touches only its own node, its in/out links and the vehicles on them, so two nodes interact only through a link joining them.
+ * Processing the groups one after another is therefore the same as a serial transfer pass in group order, and the nodes inside a group can run in parallel.
+ * Python processes the nodes in creation order, which is an arbitrary order as well, so the group order changes results only within that freedom.
+ */
+void World::build_transfer_color_groups(){
+    const int nn = (int)nodes.size();
+    vector<int> color(nn, -1);
+    vector<int> taken_by;  // taken_by[c] == i: color c is used by a neighbor of node i
+    transfer_color_groups.clear();
+    for (int i = 0; i < nn; i++){
+        Node *nd = nodes[i];
+        for (auto lk : nd->in_links){
+            int c = color[lk->start_node->id];
+            if (c >= 0) taken_by[c] = i;
+        }
+        for (auto lk : nd->out_links){
+            int c = color[lk->end_node->id];
+            if (c >= 0) taken_by[c] = i;
+        }
+        int c = 0;
+        while (c < (int)taken_by.size() && taken_by[c] == i) c++;
+        if (c == (int)taken_by.size()){
+            taken_by.push_back(-1);
+            transfer_color_groups.emplace_back();
+        }
+        color[i] = c;
+        transfer_color_groups[c].push_back(nd);
+    }
+}
+
+/**
  * @brief Main simulation loop.
  * 
  * @param duration_t Duration to run simulation.
@@ -2108,6 +2141,7 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
     }
 
     update_route_dests();
+    build_transfer_color_groups();
 
     const int nlinks = (int)links.size();
     const int nnodes = (int)nodes.size();
@@ -2170,13 +2204,14 @@ void World::main_loop(double duration_t=-1, double until_t=-1){
                 nd->flow_capacity_update();
             }
 
-            // Node transfer: serial. Serial id-ordered node processing has a sequential visibility
-            // semantics (a node's acceptance decisions are seen by later nodes through the shared
-            // out-link queues), matching Python; parallelizing it would break bit identity.
-            #pragma omp single
-            {
-                for (auto nd : nodes){
-                    nd->transfer();
+            // Node transfer, one color group after another (see build_transfer_color_groups). Nodes of
+            // one group share no link and use their own RNG streams, so the result equals a serial pass
+            // in group order and does not depend on the thread count or the schedule.
+            for (const auto &group : transfer_color_groups){
+                const int ng = (int)group.size();
+                #pragma omp for schedule(static)
+                for (int i = 0; i < ng; i++){
+                    group[i]->transfer();
                 }
             }
 
