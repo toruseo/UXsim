@@ -554,13 +554,27 @@ NB_MODULE(uxsim_cpp, m) {
         .def_rw("adjust_node_capacity", &World::adjust_node_capacity)
         .def_rw("instantaneous_TT_timestep_interval", &World::instantaneous_TT_timestep_interval)
         .def_rw("num_threads", &World::num_threads)
+        // The engine searches routes toward the destinations only; these all-pairs and all-node attributes are computed from the stored route graphs when read.
         .def_prop_ro("route_dist", [](const World &w) {
-            return w.route_dist_record.empty() ? vector<vector<double>>() : w.route_dist_record.rbegin()->second;
+            vector<vector<double>> dist;
+            if (!w.route_graphs.empty()) w.route_search_all_pairs(w.route_graphs.back(), dist, nullptr);
+            return dist;
         })
-        .def_ro("route_dist_record", &World::route_dist_record)
-        .def_ro("route_next", &World::route_next)
-        .def_rw("adj_mat_time", &World::adj_mat_time)
-        .def_rw("route_preference", &World::route_preference)
+        .def_prop_ro("route_dist_record", [](const World &w) {
+            map<int, vector<vector<double>>> record;
+            for (const auto &g : w.route_graphs){
+                w.route_search_all_pairs(g, record[g.ts], nullptr);
+            }
+            return record;
+        })
+        .def_prop_ro("route_next", [](const World &w) {
+            vector<vector<double>> dist;
+            vector<vector<int>> next;
+            if (!w.route_graphs.empty()) w.route_search_all_pairs(w.route_graphs.back(), dist, &next);
+            return next;
+        })
+        .def_prop_ro("adj_mat_time", &World::adj_mat_time_dense)
+        .def_prop_ro("route_preference", &World::route_preference_all)
         .def_rw("vehicle_log_mode", &World::vehicle_log_mode)
         .def_ro("ave_v", &World::ave_v)
         .def_ro("ave_vratio", &World::ave_vratio)
@@ -575,7 +589,7 @@ NB_MODULE(uxsim_cpp, m) {
         .def_ro("node_id", &World::node_id)
         .def_ro("link_id", &World::link_id)
         .def_ro("vehicle_id", &World::vehicle_id)
-        .def_ro("adj_mat", &World::adj_mat)
+        .def_prop_ro("adj_mat", &World::adj_mat_dense)
         .def_ro("random_seed", &World::random_seed)
         .def_ro("total_timesteps", &World::total_timesteps)
         .def_ro("delta_n", &World::delta_n)
