@@ -528,16 +528,8 @@ struct World {
     vector<vector<double>> route_preference;   // route_preference[dest_id][link_id]: preference weight for link towards dest
     vector<char> route_pref_active;            // route_pref_active[dest_id]: true once sum(route_preference[dest]) != 0
 
-    // Graph adjacency
-    vector<vector<int>> adj_mat;
-    vector<vector<double>> adj_mat_time;
-    vector<vector<int>> adj_mat_link_count;    // scratch for multi-link averaging in update_adj_time_matrix
-    vector<vector<int>> route_next;
-    map<int, vector<vector<double>>> route_dist_record;  // the newest entry is the Python attribute route_dist
-
     // Scratch buffers of route_search_all().
     // Filled by route_search_all; callers read from these.
-    // main_loop moves rsa_dist into route_dist_record and swaps rsa_next with route_next.
     struct RouteArc {
         double weight;
         int to;
@@ -547,21 +539,41 @@ struct World {
     vector<vector<double>> rsa_dist;                 // all-pairs distances
     vector<vector<int>> rsa_next;                    // all-pairs next-hop
     // Cached unique sorted out-neighbors per node for O(E) adjacency extraction when adj only has link entries.
+    // Arc k of the route graph joins node i to rsa_targets[k] for k in [rsa_target_start[i], rsa_target_start[i+1]).
     vector<size_t> rsa_target_start;
     vector<int> rsa_targets;
     int rsa_cached_nnodes = -1;
     int rsa_cached_nlinks = -1;
-
-    // Transposed route_next cache and per-destination on-path link lists for duo_update_preference:
-    // duo_route_next_T[dest * nnodes + start] = route_next[start][dest].
-    // duo_on_path_links[dest] holds ascending link IDs on the shortest-path tree toward dest.
-    vector<int> duo_route_next_T;
-    vector<vector<int>> duo_on_path_links;
+    vector<int> link_arc;                            // link_arc[link_id]: the arc joining the link's start and end nodes
     vector<int> duo_link_start_ids;
     vector<int> duo_link_end_ids;
-    bool duo_route_next_T_valid = false;
-    int duo_cached_nnodes = -1;
-    int duo_cached_nlinks = -1;
+
+    // Arc travel times of the latest route update (the average over parallel links), indexed like rsa_targets.
+    // They replace the dense node x node matrix adj_mat_time of Python.
+    vector<double> arc_time;
+    vector<int> arc_link_count;                      // scratch for multi-link averaging in update_adj_time_matrix
+
+    // Snapshot of the route graph at one route update, stored reversed: the arcs into node u are in_arcs[in_start[u] .. in_start[u+1]), with RouteArc::to holding the arc's start node.
+    // Arcs whose time is not positive are left out, as in route_search_all.
+    struct RouteGraph {
+        int ts;
+        vector<size_t> in_start;
+        vector<RouteArc> in_arcs;
+    };
+    vector<RouteGraph> route_graphs;                 // one per route update, in time order
+    // One entry per DUO preference update: the index of the route graph it used and its weight.
+    struct DuoStep {
+        int graph;
+        double weight;
+    };
+    vector<DuoStep> duo_steps;
+
+    // The route search runs only toward the destinations of the vehicles.
+    // route_preference[k] and duo_on_path_links[k] are allocated for those nodes only.
+    // A node that becomes a destination between main_loop calls gets them by replaying route_graphs and duo_steps, so they equal what an update of every node would have given.
+    vector<int> route_dests;                         // ascending destination node ids
+    vector<char> route_dest_flag;                    // route_dest_flag[node_id]
+    vector<vector<int>> duo_on_path_links;           // ascending link ids on the shortest-path tree toward the destination in the latest route graph
 
     bool flag_initialized;
 
@@ -628,8 +640,6 @@ struct World {
     int resolve_num_threads() const;
 
     void duo_update_preference(double weight);
-    void duo_prepare_cache();
-    void duo_build_transpose_parallel_work();
     void duo_update_preference_parallel_work(double weight);
     void route_choice_duo();
     void route_choice_duo_gradual();
@@ -639,6 +649,20 @@ struct World {
     void route_search_all(const vector<vector<double>> &adj, double infty);
     void route_search_all_prepare(const vector<vector<double>> &adj, double &infty, bool link_only = false);
     void route_search_all_parallel_work(int nsize, double infty);
+
+    // Route search toward the destinations (see route_graphs).
+    void ensure_route_arcs();
+    void build_route_graph();
+    void route_search_dests_parallel_work();
+    void update_route_dests();
+    // Recompute the preference row, its active flag and the on-path links of node k from route_graphs and duo_steps.
+    void replay_route_preference(int k, vector<double> &pref, char &active, vector<int> &on_path) const;
+    // Builders of the attributes that Python keeps for every node pair or every node, called when the bindings read them.
+    // route_search_all_pairs fills dist[i][j] and next[i][j] on route graph g, as Python's ROUTECHOICE.dist / next.
+    void route_search_all_pairs(const RouteGraph &g, vector<vector<double>> &dist, vector<vector<int>> *next) const;
+    vector<vector<double>> route_preference_all() const;
+    vector<vector<double>> adj_mat_time_dense() const;
+    vector<vector<int>> adj_mat_dense() const;
 
     // Enumerate k random routes between all reachable node pairs
     map<pair<int,int>, vector<vector<int>>>
