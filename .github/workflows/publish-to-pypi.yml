@@ -13,7 +13,7 @@ permissions:
 env:
   CIBUILDWHEEL_VERSION: "4.1.0"
   UV_VERSION: "0.11.28"
-  CIBW_SKIP: "pp* *-musllinux*"
+  CIBW_SKIP: "*-musllinux*"
   CIBW_BEFORE_BUILD: "pip install nanobind"
   CIBW_ENVIRONMENT: "CMAKE_ARGS=''"
   CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET='11.0'"
