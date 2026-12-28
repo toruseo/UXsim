@@ -2565,8 +2565,9 @@ World::CompactFlatLogs World::build_all_vehicle_logs_flat_compact() const {
     int *out_ltl_id = fl.ltl_id.get();
 
     // Second pass: fill arrays in parallel per vehicle (disjoint output slices)
+    // MSVC OpenMP 2.0 requires a signed loop index
     #pragma omp parallel for schedule(guided) num_threads(nth)
-    for (size_t vi = 0; vi < nv; vi++) {
+    for (int64_t vi = 0; vi < static_cast<int64_t>(nv); vi++) {
         fill_vehicle_log_slice(
             vehicles[vi], delta_t, false, 0,
             static_cast<size_t>(fl.offsets[vi]),
@@ -2630,8 +2631,9 @@ World::FullFlatLogs World::build_all_vehicle_logs_flat(bool int_time) const {
     double *out_ltl_t = fl.ltl_t.get();
     int *out_ltl_id = fl.ltl_id.get();
 
+    // MSVC OpenMP 2.0 requires a signed loop index
     #pragma omp parallel for schedule(guided) num_threads(nth)
-    for (size_t vi = 0; vi < nv; vi++) {
+    for (int64_t vi = 0; vi < static_cast<int64_t>(nv); vi++) {
         fill_vehicle_log_slice(
             vehicles[vi], delta_t, int_time, static_cast<size_t>(n_missing[vi]),
             static_cast<size_t>(fl.offsets[vi]),

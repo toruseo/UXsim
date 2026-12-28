@@ -27,7 +27,7 @@ jobs:
         run: |
           python -m cibuildwheel --output-dir wheelhouse
         env:
-          CIBW_SKIP: "pp* *-musllinux*"
+          CIBW_SKIP: "*-musllinux*"
           CIBW_BEFORE_BUILD: "pip install nanobind"
           CIBW_ENVIRONMENT: "CMAKE_ARGS=''"
           CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET='11.0'"
