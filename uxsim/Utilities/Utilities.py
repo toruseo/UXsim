@@ -51,6 +51,15 @@ def generate_grid_network(W, imax, jmax, **kwargs):
     return nodes, links
 
 
+def _take_k_paths(paths, k):
+    """Take positive integer prefixes without exhausting the path generator."""
+    is_integer_k = isinstance(k, int) or (isinstance(k, np.integer) and k.dtype.kind in "iu")
+    if is_integer_k and k > 0:
+        return [path for _, path in zip(range(k), paths)]
+    # Preserve other slice semantics, including path validation for k <= 0.
+    return list(paths)[:k]
+
+
 def enumerate_k_shortest_routes(W, source, target, k=1, cost_function=lambda l: l.length/l.u, print_stats=0, return_cost=False):
     """
     Enumerate the k shortest routes between two nodes in a network. By default, `enumerate_k_shortest_routes(W, "O", "D")` returns the shortest path from node "O" to "D" based on the free-flow travel time. 
@@ -83,7 +92,8 @@ def enumerate_k_shortest_routes(W, source, target, k=1, cost_function=lambda l: 
     for l in W.LINKS:
         G.add_edge(l.start_node.name, l.end_node.name, weight=cost_function(l))
 
-    k_shortest_paths = list(nx.shortest_simple_paths(G, W.get_node(source).name, W.get_node(target).name, weight='weight'))[:k]
+    paths = nx.shortest_simple_paths(G, W.get_node(source).name, W.get_node(target).name, weight='weight')
+    k_shortest_paths = _take_k_paths(paths, k)
     routes = []
     costs = []
     for path in k_shortest_paths:
@@ -140,7 +150,8 @@ def enumerate_k_shortest_routes_on_t(W, source, target, t, k=1, cost_function=la
     for l in W.LINKS:
         G.add_edge(l.start_node.name, l.end_node.name, weight=cost_function(l, t))
 
-    k_shortest_paths = list(nx.shortest_simple_paths(G, W.get_node(source).name, W.get_node(target).name, weight='weight'))[:k]
+    paths = nx.shortest_simple_paths(G, W.get_node(source).name, W.get_node(target).name, weight='weight')
+    k_shortest_paths = _take_k_paths(paths, k)
     routes = []
     costs = []
     for path in k_shortest_paths:
