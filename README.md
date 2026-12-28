@@ -36,7 +36,7 @@ If you are interested, please see:
   - Dependency-free: you can use the simulator by doing `pip install uxsim` only
 - Provides a seamless user experience by integrating scenario construction, simulation, and data analysis into a unified, transparent Python workflow
 - Optional C++ accelerated simulation engine without external dependency
-- LLM friendly: AI agents can easily set up simulation scenarios and conduct various experiments autonomously and efficiently thanks to the code-only design
+- LLM friendly: AI agents can easily set up simulation scenarios and conduct various experiments autonomously and efficiently thanks to the code-only design. [A skill for AI agents is available](https://github.com/UXsim-dev/AI-agent-skills/blob/main/skills/uxsim/SKILL.md).
 
 ## Simulation Examples
 
