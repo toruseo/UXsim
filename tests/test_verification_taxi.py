@@ -84,6 +84,25 @@ def test_taxi_small_scale():
     assert equal_tolerance(Handler.travel_times[4], 600, rel_tol=0.3)
     assert equal_tolerance(Handler.travel_times[5], 600, rel_tol=0.3)
 
+def test_trip_request_default_names_are_unique():
+    W = World(name="", deltan=5, tmax=1200, print_mode=0, save_mode=0, show_mode=0)
+    W.addNode("1", 0, 0)
+    W.addNode("2", 1, 0)
+    W.addLink("1-2", "1", "2", length=500)
+    W.addLink("2-1", "2", "1", length=500)
+    W.addVehicle("1", None, 0, mode="taxi")
+
+    Handler = TaxiHandler_nearest(W)
+    Handler.add_trip_request("1", "2", 0)
+    W.exec_simulation(duration_t=60)
+    Handler.assign_trip_request_to_taxi()
+    assert len(Handler.trip_requests) == 0
+    Handler.add_trip_request("2", "1", 0) # added after the first request was assigned
+
+    assert [tr.name for tr in Handler.trip_requests_all] == [0, 1]
+    assert Handler.get_trip(0) is Handler.trip_requests_all[0]
+    assert Handler.get_trip(1) is Handler.trip_requests_all[1]
+
 @pytest.mark.flaky(reruns=10)
 def test_taxi_small_scale_mixed_mode():        
     # World definition
