@@ -903,6 +903,11 @@ def test_vehicle_group_stats():
     assert df["average_detour_ratio"][df["group"]=="depart_t=0"].values[0] < df["average_detour_ratio"][df["group"]=="depart_t=1500"].values[0]
     assert df["average_speed"][df["group"]=="depart_t=0"].values[0] > df["average_speed"][df["group"]=="depart_t=1500"].values[0]
 
+    # default group names
+    groups = [group_dict["depart_t=0"], group_dict["depart_t=1500"]]
+    df = W.analyzer.vehicle_groups_to_pandas(groups)
+    assert list(df["group"]) == [f"group 0 including {groups[0][0].name}", f"group 1 including {groups[1][0].name}"]
+
 def test_change_jam_density():
     W = World(
         name="",
