@@ -9264,6 +9264,31 @@ def test_route_search_distances_match_python_mode():
     assert np.allclose(run(True), run(False))
 
 
+@pytest.mark.parametrize("equal_lengths", [True, False])
+def test_route_update_follows_shortest_paths(equal_lengths):
+    """The first route update prefers exactly the links on the shortest path trees of ROUTECHOICE.next, also when many routes take equally long and with a closed link."""
+    n = 8
+    rng = np.random.default_rng(0)
+    W = World(cpp=True, name='', deltan=5, tmax=300, print_mode=0, random_seed=0, duo_noise=0.0, duo_update_time=300)
+    nodes = [[W.addNode(f'{i}_{j}', i, j) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(n):
+            for k, l in ((i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)):
+                if 0 <= k < n and 0 <= l < n:
+                    W.addLink(f'{i}_{j}-{k}_{l}', nodes[i][j], nodes[k][l], length=700 if equal_lengths else rng.uniform(100, 1000),
+                              capacity_in=0 if (i, j, k, l) == (3, 3, 3, 4) else None)
+    for i in range(n):
+        for j in range(n):
+            W.addVehicle(nodes[n-1-i][j], nodes[i][j], 0)
+    W.exec_simulation(until_t=10)
+
+    preference = np.array(W._cpp_world.route_preference)
+    next_node = W.ROUTECHOICE.next
+    for dest in range(n * n):
+        on_path = [next_node[link.start_node.id, dest] == link.end_node.id for link in W.LINKS]
+        assert (preference[dest] > 0).tolist() == on_path
+
+
 def test_vehicle_registries_match_python_mode():
     """VEHICLES_LIVING and VEHICLES_RUNNING after every chunk and the final link entry times equal Python mode, with vehicles added between chunks that depart in the past, inside the next chunk, and after it."""
     def run(cpp):

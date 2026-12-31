@@ -1424,6 +1424,8 @@ void World::ensure_route_arcs(){
     rsa_target_start[nsize] = rsa_targets.size();
     rsa_cached_nnodes = nsize;
     rsa_cached_nlinks = nlinks;
+    route_hierarchy.rank.clear();
+    route_hierarchy_dests = 0;
 
     link_arc.resize(nlinks);
     duo_link_start_ids.resize(nlinks);
@@ -1699,11 +1701,174 @@ static void on_path_links_to(const World::RouteGraph &g, int dest, const vector<
 }
 
 /**
+ * @brief Rank the nodes by minimum degree elimination and list the arcs and triangles of the hierarchy.
+ *
+ * Returns false, leaving no hierarchy, when it would need more than max_triangles.
+ */
+bool RouteHierarchy::build(const vector<size_t> &target_start, const vector<int> &targets, size_t max_triangles){
+    const int n = (int)target_start.size() - 1;
+    *this = RouteHierarchy();
+    vector<std::set<int>> neighbors(n);
+    for (int i = 0; i < n; i++){
+        for (size_t k = target_start[i]; k < target_start[i + 1]; k++){
+            if (targets[k] == i) continue;
+            neighbors[i].insert(targets[k]);
+            neighbors[targets[k]].insert(i);
+        }
+    }
+    std::set<pair<size_t, int>> queue;
+    for (int i = 0; i < n; i++) queue.insert({neighbors[i].size(), i});
+    vector<int> order, node_rank(n);
+    size_t n_triangles = 0;
+    while (!queue.empty()){
+        const int v = queue.begin()->second;
+        queue.erase(queue.begin());
+        node_rank[v] = (int)order.size();
+        order.push_back(v);
+        const auto &nb = neighbors[v];  // the neighbors with a higher rank
+        n_triangles += nb.size() * (nb.size() - 1) / 2;
+        if (n_triangles > max_triangles) return false;
+        for (int a : nb){
+            queue.erase({neighbors[a].size(), a});
+            neighbors[a].erase(v);
+            for (int b : nb) if (b != a) neighbors[a].insert(b);
+            queue.insert({neighbors[a].size(), a});
+        }
+    }
+
+    start.push_back(0);
+    for (int v : order){
+        for (int a : neighbors[v]) head.push_back(node_rank[a]);
+        std::sort(head.begin() + start.back(), head.end());
+        start.push_back((int)head.size());
+    }
+    auto arc = [&](int low, int high){
+        return (int)(std::lower_bound(head.begin() + start[low], head.begin() + start[low + 1], high) - head.begin());
+    };
+    for (int i = 0; i < n; i++){
+        for (size_t k = target_start[i]; k < target_start[i + 1]; k++){
+            const int a = node_rank[i], b = node_rank[targets[k]];
+            arc_of.push_back(a == b ? -1 : arc(std::min(a, b), std::max(a, b)));
+        }
+    }
+    triangles.reserve(n_triangles);
+    for (int r = 0; r < n; r++){
+        for (int i = start[r]; i < start[r + 1]; i++){
+            for (int j = i + 1; j < start[r + 1]; j++) triangles.push_back({i, j, arc(head[i], head[j])});
+        }
+    }
+    up.resize(head.size());
+    down.resize(head.size());
+    rank = std::move(node_rank);
+    return true;
+}
+
+void RouteHierarchy::set_times(const vector<size_t> &target_start, const vector<int> &targets, const vector<double> &time){
+    const double infty = std::numeric_limits<double>::infinity();
+    std::fill(up.begin(), up.end(), infty);
+    std::fill(down.begin(), down.end(), infty);
+    for (size_t i = 0; i < rank.size(); i++){
+        for (size_t k = target_start[i]; k < target_start[i + 1]; k++){
+            if (arc_of[k] < 0 || !(time[k] > 0.0)) continue;
+            (rank[i] < rank[targets[k]] ? up : down)[arc_of[k]] = time[k];
+        }
+    }
+    for (const auto &t : triangles){
+        up[t.top] = std::min(up[t.top], down[t.down] + up[t.up]);
+        down[t.top] = std::min(down[t.top], down[t.up] + up[t.down]);
+    }
+}
+
+/**
+ * @brief Travel time from every node to at most DESTS destinations: dist[r * DESTS + d] from the node with rank r to dests[d].
+ */
+void RouteHierarchy::times_to(const int *dests, int n_dests, vector<double> &dist) const {
+    const int n = (int)rank.size();
+    dist.assign((size_t)n * DESTS, std::numeric_limits<double>::infinity());
+    int first = n;
+    for (int d = 0; d < n_dests; d++){
+        dist[(size_t)rank[dests[d]] * DESTS + d] = 0.0;
+        first = std::min(first, rank[dests[d]]);
+    }
+    auto relax = [](double *to, const double *from, double time){
+        for (int d = 0; d < DESTS; d++){
+            const double t = from[d] + time;
+            to[d] = t < to[d] ? t : to[d];
+        }
+    };
+    for (int r = first; r < n; r++){
+        for (int a = start[r]; a < start[r + 1]; a++) relax(&dist[(size_t)head[a] * DESTS], &dist[(size_t)r * DESTS], down[a]);
+    }
+    for (int r = n - 1; r >= 0; r--){
+        for (int a = start[r]; a < start[r + 1]; a++) relax(&dist[(size_t)r * DESTS], &dist[(size_t)head[a] * DESTS], up[a]);
+    }
+}
+
+/**
+ * @brief Collect duo_on_path_links of at most RouteHierarchy::DESTS destinations with the hierarchy: every node takes the arc that gives the shortest travel time.
+ *
+ * The result equals that of on_path_links_to. A destination for which rounding could decide between two arcs is left to that function, so ties are broken in one way only.
+ */
+void World::route_search_dest_block(const int *dests, int n_dests){
+    constexpr int D = RouteHierarchy::DESTS;
+    const double infty = std::numeric_limits<double>::infinity();
+    const int n = (int)nodes.size();
+    vector<double> &dist = tls_route_dist;
+    vector<int> &next = tls_route_next;
+    route_hierarchy.times_to(dests, n_dests, dist);
+    next.assign((size_t)n * D, -1);
+    bool tie[D] = {};
+    for (int i = 0; i < n; i++){
+        double best[D], second[D];
+        std::fill_n(best, D, infty);
+        std::fill_n(second, D, infty);
+        int *to = &next[(size_t)i * D];
+        for (size_t k = rsa_target_start[i]; k < rsa_target_start[i + 1]; k++){
+            if (!(arc_time[k] > 0.0)) continue;
+            const int j = rsa_targets[k];
+            const double time = arc_time[k];
+            const double *rest = &dist[(size_t)route_hierarchy.rank[j] * D];
+            for (int d = 0; d < D; d++){
+                const double t = time + rest[d];
+                const bool better = t < best[d];
+                second[d] = better ? best[d] : (t < second[d] ? t : second[d]);
+                best[d] = better ? t : best[d];
+                to[d] = better ? j : to[d];
+            }
+        }
+        // The margin is far above the rounding error of a path. The test is false when `second` is infinite.
+        for (int d = 0; d < D; d++) tie[d] |= second[d] - best[d] <= 1e-10 * best[d];
+    }
+    for (int d = 0; d < n_dests; d++){
+        if (tie[d]) continue;
+        next[(size_t)dests[d] * D + d] = dests[d];
+        vector<int> &out = duo_on_path_links[dests[d]];
+        out.clear();
+        for (size_t lid = 0; lid < links.size(); lid++){
+            if (next[(size_t)duo_link_start_ids[lid] * D + d] == duo_link_end_ids[lid]) out.push_back((int)lid);
+        }
+    }
+    // Last, because on_path_links_to overwrites the scratch.
+    for (int d = 0; d < n_dests; d++){
+        if (tie[d]) on_path_links_to(route_graphs.back(), dests[d], duo_link_start_ids, duo_link_end_ids, duo_on_path_links[dests[d]]);
+    }
+}
+
+/**
  * @brief Route search toward every destination on the latest route graph (orphaned omp for: call inside a parallel region or serially).
  */
 void World::route_search_dests_parallel_work(){
     const RouteGraph &g = route_graphs.back();
     const int ndests = (int)route_dests.size();
+    if (!route_hierarchy.rank.empty()){
+        #pragma omp single
+        route_hierarchy.set_times(rsa_target_start, rsa_targets, arc_time);
+        #pragma omp for schedule(static)
+        for (int d = 0; d < ndests; d += RouteHierarchy::DESTS){
+            route_search_dest_block(&route_dests[d], std::min(RouteHierarchy::DESTS, ndests - d));
+        }
+        return;
+    }
     #pragma omp for schedule(static)
     for (int d = 0; d < ndests; d++){
         int k = route_dests[d];
@@ -1777,6 +1942,12 @@ void World::update_route_dests(){
         for (size_t k = 0; k < nsize; k++){
             if (route_dest_flag[k]) route_dests.push_back((int)k);
         }
+    }
+    // The hierarchy pays off when it has fewer triangles than the links that Dijkstra scans for all destinations.
+    // It does not depend on the destinations, so only a rejected one is tried again, once their number has doubled.
+    if (route_hierarchy.rank.empty() && route_dests.size() > 2 * route_hierarchy_dests){
+        route_hierarchy_dests = route_dests.size();
+        route_hierarchy.build(rsa_target_start, rsa_targets, route_dests.size() * links.size());
     }
 }
 
