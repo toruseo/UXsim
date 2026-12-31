@@ -466,6 +466,25 @@ private:
     size_t cur_cap = 0;
 };
 
+// Customizable contraction hierarchy of the route graph (Dibbelt, Strasser and Wagner, 2016).
+// The nodes are ranked once per network. New travel times then need only a pass over `triangles`, after which one upward and one downward sweep give the travel times from all nodes to DESTS destinations.
+struct RouteHierarchy {
+    static constexpr int DESTS = 8;
+    struct Triangle {
+        int down, up, top;  // the path over arcs `down` and `up` is an alternative for arc `top`
+    };
+    vector<int> rank;             // by node id; empty when there is no hierarchy
+    vector<int> start;            // arcs of the node with rank r to higher ranks: start[r] .. start[r+1]
+    vector<int> head;             // rank at the higher end of each arc, ascending per node
+    vector<int> arc_of;           // arc of each route graph arc, -1 for a self-loop
+    vector<Triangle> triangles;   // in ascending rank of their lowest node
+    vector<double> up, down;      // travel time over each arc, to and from its higher end
+
+    bool build(const vector<size_t> &target_start, const vector<int> &targets, size_t max_triangles);
+    void set_times(const vector<size_t> &target_start, const vector<int> &targets, const vector<double> &time);
+    void times_to(const int *dests, int n_dests, vector<double> &dist) const;
+};
+
 // -----------------------------------------------------------------------
 // MARK: class World
 // -----------------------------------------------------------------------
@@ -576,6 +595,8 @@ struct World {
     // A node that becomes a destination between main_loop calls gets them by replaying route_graphs and duo_steps, so they equal what an update of every node would have given.
     vector<int> route_dests;                         // ascending destination node ids
     vector<char> route_dest_flag;                    // route_dest_flag[node_id]
+    RouteHierarchy route_hierarchy;
+    size_t route_hierarchy_dests = 0;                // number of destinations when it was last built or rejected
     vector<vector<int>> duo_on_path_links;           // ascending link ids on the shortest-path tree toward the destination in the latest route graph
 
     bool flag_initialized;
@@ -657,6 +678,7 @@ struct World {
     void ensure_route_arcs();
     void build_route_graph();
     void route_search_dests_parallel_work();
+    void route_search_dest_block(const int *dests, int n_dests);
     void update_route_dests();
     // Recompute the preference row, its active flag and the on-path links of node k from route_graphs and duo_steps.
     void replay_route_preference(int k, vector<double> &pref, char &active, vector<int> &on_path) const;
