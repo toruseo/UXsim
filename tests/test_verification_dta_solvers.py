@@ -362,3 +362,47 @@ def test_DTA_dynamic_congestion_pricing_on_highway_bottleneck():
     assert l.average_travel_time_between(500,3000) > 300    #without pricing: congested
     assert 150 < l.average_travel_time_between(4000,6000) < 200 #with pricing: close to free-flow
     assert l.average_travel_time_between(7000,8000) == 150  #with too much pricing: free-flow (no travelers)
+
+
+@pytest.mark.parametrize("solver_cls", [SolverDUE, SolverDSO_D2D])
+@pytest.mark.parametrize(
+    ("swap_prob", "route_order"),
+    [
+        (0.0, ["slow", "fast", "mid"]),
+        (1.0, ["slow", "mid", "fast"]),
+    ],
+)
+def test_dta_t_gap_uses_best_alternative_from_initial_cost(solver_cls, swap_prob, route_order):
+    def create_world():
+        W = uxsim.World(
+            name="",
+            deltan=1,
+            tmax=200,
+            print_mode=0,
+            save_mode=0,
+            show_mode=0,
+            hard_deterministic_mode=True,
+            random_seed=0,
+        )
+        W.addNode("O", 0, 0)
+        W.addNode("D", 1, 0)
+        W.addLink("slow", "O", "D", length=1000, free_flow_speed=10)
+        W.addLink("fast", "O", "D", length=200, free_flow_speed=10)
+        W.addLink("mid", "O", "D", length=600, free_flow_speed=10)
+        W.adddemand("O", "D", 0, 1, 1)
+        for v in W.VEHICLES.values():
+            v.enforce_route(["slow"])
+        return W
+
+    solver = solver_cls(create_world)
+    route_sets = {("O", "D"): [[r] for r in route_order]}
+    solver.solve(max_iter=2, swap_prob=swap_prob, route_sets=route_sets, print_progress=False)
+
+    assert solver.t_gaps[0] == pytest.approx(80.0)
+    assert solver.potential_swaps[0] == 1
+    if swap_prob == 1.0:
+        assert solver.n_swaps[0] == 1
+        assert list(solver.route_log[1].values()) == [["fast"]]
+    else:
+        assert solver.n_swaps[0] == 0
+        assert list(solver.route_log[1].values()) == [["slow"]]

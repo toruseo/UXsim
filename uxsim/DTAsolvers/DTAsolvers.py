@@ -217,20 +217,20 @@ class SolverDUE:
                 route_changed = None
                 t_gap = 0
 
-                cost_current = r.actual_travel_time(ts[0]) + sum([l.get_toll(ts[i]) for i,l in enumerate(r)])
+                cost_initial = r.actual_travel_time(ts[0]) + sum([l.get_toll(ts[i]) for i,l in enumerate(r)])
+                best_cost = cost_initial
 
                 potential_n_swap_updated = potential_n_swap
                 for alt_route in route_set[o,d]:
                     alt_route_tts = alt_route.actual_travel_time(ts[0], return_details=True)[1]
                     cost_alt = alt_route.actual_travel_time(ts[0]) + sum([l.get_toll(ts[0]+sum(alt_route_tts[:i])) for i,l in enumerate(alt_route)])
-                    if cost_alt < cost_current:
-                        if flag_route_changed == False or (cost_alt < cost_current):
-                            t_gap = cost_current - cost_alt
-                            potential_n_swap_updated = potential_n_swap + W.DELTAN
-                            if flag_swap:
-                                flag_route_changed = True
-                                route_changed = alt_route
-                                cost_current = cost_alt
+                    if cost_alt < best_cost:
+                        best_cost = cost_alt
+                        t_gap = cost_initial - best_cost
+                        potential_n_swap_updated = potential_n_swap + W.DELTAN
+                        if flag_swap:
+                            flag_route_changed = True
+                            route_changed = alt_route
 
                 potential_n_swap = potential_n_swap_updated
 
@@ -581,7 +581,8 @@ class SolverDSO_D2D:
 
                 ext = estimate_congestion_externality_route(W, r, ts[0])
                 private_cost = r.actual_travel_time(ts[0])
-                cost_current = private_cost+ext
+                cost_initial = private_cost+ext
+                best_cost = cost_initial
 
                 potential_n_swap_updated = potential_n_swap
 
@@ -590,14 +591,13 @@ class SolverDSO_D2D:
                     private_cost = alt_route.actual_travel_time(ts[0])
                     cost_alt = private_cost+ext
 
-                    if cost_alt < cost_current:
-                        if flag_route_changed == False or (cost_alt < cost_current):
-                            t_gap = cost_current - cost_alt
-                            potential_n_swap_updated = potential_n_swap + W.DELTAN
-                            if flag_swap:
-                                flag_route_changed = True
-                                route_changed = alt_route
-                                cost_current = cost_alt
+                    if cost_alt < best_cost:
+                        best_cost = cost_alt
+                        t_gap = cost_initial - best_cost
+                        potential_n_swap_updated = potential_n_swap + W.DELTAN
+                        if flag_swap:
+                            flag_route_changed = True
+                            route_changed = alt_route
 
                 potential_n_swap = potential_n_swap_updated
 
